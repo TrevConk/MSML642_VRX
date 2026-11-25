@@ -8,19 +8,28 @@ class GazeboVRXUtils:
 
     def __init__(
         self,
-        world_name: str = "sydney_regatta",
+        world_name: str | None = None,
         model_name: str = "wamv",
         base_link_name: str = "wamv::wamv/base_link",
     ):
-        self.world_name = world_name
+        self.world_name = world_name or self._detect_world_name()
         self.model_name = model_name
         self.base_link_name = base_link_name
 
-        # Linear + quadratic drag proxy coefficients matching VRX surge/sway scale
         self.linear_drag = 100.0
         self.quad_drag = 150.0
 
-    def _run_gz(self, args: list[str], timeout: float = 5.0) -> bool:
+    def _detect_world_name(self) -> str:
+        """Auto-detect the active Gazebo world name from /world/*/set_pose."""
+        res = subprocess.run(["gz", "service", "-l"], capture_output=True, text=True, timeout=5.0)
+        for line in res.stdout.splitlines():
+            if line.startswith("/world/") and line.endswith("/set_pose"):
+                detected = line.split("/")[2]
+                print(f"[GazeboVRXUtils] Detected active world: {detected}")
+                return detected
+        return "sydney_regatta"
+
+    def _run_gz(self, args: list[str], timeout: float = 5.0, expect_true: bool = False) -> bool:
         try:
             res = subprocess.run(
                 args,
@@ -29,8 +38,16 @@ class GazeboVRXUtils:
                 text=True,
                 timeout=timeout,
             )
-            return res.returncode == 0
+            ok = res.returncode == 0 and (not expect_true or "data: true" in res.stdout)
+            if not ok:
+                print(
+                    f"[GazeboVRXUtils] Command failed: {' '.join(args[:4])}\n"
+                    f"  stdout: {res.stdout.strip()}\n"
+                    f"  stderr: {res.stderr.strip()}"
+                )
+            return ok
         except subprocess.TimeoutExpired:
+            print(f"[GazeboVRXUtils] Command timed out: {' '.join(args[:4])}")
             return False
 
     def set_pose(
