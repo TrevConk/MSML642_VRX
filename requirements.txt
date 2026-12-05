@@ -1,0 +1,10 @@
+# Ubuntu 24.04 / Python 3.12. Install ROS 2 Jazzy and its Harmonic vendor
+# packages through apt and build the pinned VRX jazzy source (see README.md).
+--extra-index-url https://download.pytorch.org/whl/cpu
+gymnasium==1.4.0
+stable-baselines3==2.9.2
+torch==2.15.0+cpu
+numpy==2.5.4
+matplotlib==3.11.2
+tensorboard==2.21.0
+opencv-python-headless==5.1.0.95
