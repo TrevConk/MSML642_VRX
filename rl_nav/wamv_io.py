@@ -4,7 +4,8 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Imu, LaserScan, NavSatFix
+from rosgraph_msgs.msg import Clock
+from sensor_msgs.msg import Imu, JointState, LaserScan, NavSatFix
 from std_msgs.msg import Float64
 
 
@@ -20,6 +21,8 @@ class WamvIO(Node):
     def __init__(self, num_lidar_sectors: int = 8, max_lidar_range: float = 30.0, verbose: bool = False):
         super().__init__("wamv_io_rl")
         self._lock = threading.Lock()
+        self._clock_changed = threading.Condition()
+        self._sim_time = None
         self.num_lidar_sectors = num_lidar_sectors
         self.max_lidar_range = max_lidar_range
 
@@ -28,6 +31,7 @@ class WamvIO(Node):
             "lon": None,
             "yaw_rad": None,
             "yaw_rate": 0.0,
+            "thruster_angles": None,
             "lidar_sectors": np.ones(num_lidar_sectors, dtype=np.float32),
             "min_lidar_dist": max_lidar_range,
         }
@@ -39,12 +43,28 @@ class WamvIO(Node):
 
         self.create_subscription(NavSatFix, "/wamv/sensors/gps/gps/fix", self._gps_cb, qos_profile_sensor_data)
         self.create_subscription(Imu, "/wamv/sensors/imu/imu/data", self._imu_cb, qos_profile_sensor_data)
+        self.create_subscription(Clock, "/clock", self._clock_cb, qos_profile_sensor_data)
+        self.create_subscription(JointState, "/wamv/joint_states", self._joint_cb, qos_profile_sensor_data)
         self.create_subscription(
             LaserScan, "/wamv/sensors/lidars/lidar_wamv_sensor/scan", self._lidar_cb, qos_profile_sensor_data
         )
 
         if verbose:
             self.create_timer(1.0, self._log_status)
+
+    def _clock_cb(self, msg: Clock):
+        with self._clock_changed:
+            self._sim_time = msg.clock.sec + msg.clock.nanosec * 1e-9
+            self._clock_changed.notify_all()
+
+    def wait_sim_time(self, duration: float, timeout: float = 10.0) -> float:
+        with self._clock_changed:
+            if not self._clock_changed.wait_for(lambda: self._sim_time is not None, timeout):
+                raise RuntimeError("No simulation clock received on /clock")
+            start = self._sim_time
+            if not self._clock_changed.wait_for(lambda: self._sim_time >= start + duration, timeout):
+                raise RuntimeError("Simulation clock stopped advancing")
+            return self._sim_time - start
 
     def _gps_cb(self, msg: NavSatFix):
         with self._lock:
@@ -56,6 +76,14 @@ class WamvIO(Node):
         with self._lock:
             self.state["yaw_rad"] = quat_to_yaw(q.x, q.y, q.z, q.w)
             self.state["yaw_rate"] = msg.angular_velocity.z
+
+    def _joint_cb(self, msg: JointState):
+        positions = dict(zip(msg.name, msg.position))
+        left = positions.get("wamv/left_chassis_engine_joint")
+        right = positions.get("wamv/right_chassis_engine_joint")
+        if left is not None and right is not None:
+            with self._lock:
+                self.state["thruster_angles"] = (left, right)
 
     def _lidar_cb(self, msg: LaserScan):
         ranges = np.asarray(msg.ranges, dtype=np.float32)
@@ -91,6 +119,7 @@ class WamvIO(Node):
                 "lon": self.state["lon"],
                 "yaw_rad": self.state["yaw_rad"],
                 "yaw_rate": self.state["yaw_rate"],
+                "thruster_angles": self.state["thruster_angles"],
                 "lidar_sectors": self.state["lidar_sectors"].copy(),
                 "min_lidar_dist": self.state["min_lidar_dist"],
             }

@@ -1,10 +1,10 @@
 import math
 import subprocess
-from typing import Tuple
+import time
 
 
 class GazeboVRXUtils:
-    """Gazebo Harmonic CLI helpers for WAM-V pose resets and hidden water currents."""
+    """Helpers for Gazebo Harmonic pose resets, pause control, and persistent water-current wrenches."""
 
     def __init__(
         self,
@@ -16,17 +16,21 @@ class GazeboVRXUtils:
         self.model_name = model_name
         self.base_link_name = base_link_name
 
-        self.linear_drag = 100.0
-        self.quad_drag = 150.0
+        # Hydrodynamic current drag coefficients scaled for 4000 N/thruster WAM-V
+        self.linear_drag = 350.0
+        self.quad_drag = 450.0
 
     def _detect_world_name(self) -> str:
         """Auto-detect the active Gazebo world name from /world/*/set_pose."""
-        res = subprocess.run(["gz", "service", "-l"], capture_output=True, text=True, timeout=5.0)
-        for line in res.stdout.splitlines():
-            if line.startswith("/world/") and line.endswith("/set_pose"):
-                detected = line.split("/")[2]
-                print(f"[GazeboVRXUtils] Detected active world: {detected}")
-                return detected
+        try:
+            res = subprocess.run(["gz", "service", "-l"], capture_output=True, text=True, timeout=5.0)
+            for line in res.stdout.splitlines():
+                if line.startswith("/world/") and line.endswith("/set_pose"):
+                    detected = line.split("/")[2]
+                    print(f"[GazeboVRXUtils] Detected active world: {detected}")
+                    return detected
+        except subprocess.TimeoutExpired:
+            pass
         return "sydney_regatta"
 
     def _run_gz(self, args: list[str], timeout: float = 5.0, expect_true: bool = False) -> bool:
@@ -50,73 +54,75 @@ class GazeboVRXUtils:
             print(f"[GazeboVRXUtils] Command timed out: {' '.join(args[:4])}")
             return False
 
-    def set_pose(
-        self,
-        x: float = -532.0,
-        y: float = 162.0,
-        z: float = 0.1,
-        yaw: float = 1.0,
-    ) -> bool:
-        """Teleport WAM-V to a target world pose (default is Sydney Regatta start)."""
+    def set_paused(self, paused: bool) -> bool:
+        req = f"pause: {'true' if paused else 'false'}"
+        return self._run_gz(
+            [
+                "gz", "service",
+                "-s", f"/world/{self.world_name}/control",
+                "--reqtype", "gz.msgs.WorldControl",
+                "--reptype", "gz.msgs.Boolean",
+                "--timeout", "2000",
+                "--req", req,
+            ],
+            expect_true=True,
+        )
+
+    def set_pose(self, x: float, y: float, z: float, yaw: float) -> bool:
         qz = math.sin(yaw / 2.0)
         qw = math.cos(yaw / 2.0)
         req = (
             f'name: "{self.model_name}", '
-            f'position: {{x: {x}, y: {y}, z: {z}}}, '
-            f'orientation: {{x: 0.0, y: 0.0, z: {qz}, w: {qw}}}'
+            f"position: {{x: {x:.4f}, y: {y:.4f}, z: {z:.4f}}}, "
+            f"orientation: {{x: 0.0, y: 0.0, z: {qz:.6f}, w: {qw:.6f}}}"
         )
-        return self._run_gz([
+        cmd = [
             "gz", "service",
             "-s", f"/world/{self.world_name}/set_pose/blocking",
             "--reqtype", "gz.msgs.Pose",
             "--reptype", "gz.msgs.Boolean",
-            "--timeout", "2000",
+            "--timeout", "5000",
             "--req", req,
-        ])
+        ]
+        for _ in range(2):
+            if self._run_gz(cmd, timeout=7.0, expect_true=True):
+                return True
+            time.sleep(0.2)
+        return False
 
-    def set_paused(self, paused: bool) -> bool:
-        """Pause or unpause the Gazebo world."""
-        flag = "true" if paused else "false"
-        return self._run_gz([
-            "gz", "service",
-            "-s", f"/world/{self.world_name}/control",
-            "--reqtype", "gz.msgs.WorldControl",
-            "--reptype", "gz.msgs.Boolean",
-            "--timeout", "2000",
-            "--req", f"pause: {flag}",
-        ])
-
-    def compute_current_force(
-        self,
-        current_xy: Tuple[float, float],
-        boat_vel_xy: Tuple[float, float] = (0.0, 0.0),
-    ) -> Tuple[float, float]:
-        """Convert water current velocity (m/s) into world-frame force (N)."""
-        rel_vx = current_xy[0] - boat_vel_xy[0]
-        rel_vy = current_xy[1] - boat_vel_xy[1]
-        fx = self.linear_drag * rel_vx + self.quad_drag * rel_vx * abs(rel_vx)
-        fy = self.linear_drag * rel_vy + self.quad_drag * rel_vy * abs(rel_vy)
-        return fx, fy
+    def compute_current_force(self, current_xy: tuple[float, float]) -> tuple[float, float]:
+        cx, cy = current_xy
+        speed = math.hypot(cx, cy)
+        if speed < 1e-6:
+            return 0.0, 0.0
+        mag = self.linear_drag * speed + self.quad_drag * (speed ** 2)
+        return mag * (cx / speed), mag * (cy / speed)
 
     def apply_current_wrench(self, fx: float, fy: float) -> bool:
-        """Apply a persistent world-frame force (N) to the WAM-V base link."""
-        msg = (
+        payload = (
             f'entity: {{name: "{self.base_link_name}", type: LINK}}, '
-            f'wrench: {{force: {{x: {fx:.2f}, y: {fy:.2f}, z: 0.0}}}}'
+            f"wrench: {{force: {{x: {fx:.3f}, y: {fy:.3f}, z: 0.0}}}}"
         )
-        return self._run_gz([
+        cmd = [
             "gz", "topic",
             "-t", f"/world/{self.world_name}/wrench/persistent",
             "-m", "gz.msgs.EntityWrench",
-            "-p", msg,
-        ])
+            "-p", payload,
+        ]
+        # Gazebo adds every persistent wrench until it receives a clear message.
+        return self._run_gz(cmd)
 
     def clear_current_wrench(self) -> bool:
-        """Clear persistent water current wrench on reset."""
-        msg = f'name: "{self.base_link_name}", type: LINK'
-        return self._run_gz([
+        payload = f'name: "{self.base_link_name}", type: LINK'
+        cmd = [
             "gz", "topic",
             "-t", f"/world/{self.world_name}/wrench/clear",
             "-m", "gz.msgs.Entity",
-            "-p", msg,
-        ])
+            "-p", payload,
+        ]
+        ok = True
+        for i in range(2):
+            ok = self._run_gz(cmd) and ok
+            if i == 0:
+                time.sleep(0.05)
+        return ok
