@@ -4,6 +4,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from ros_gz_interfaces.msg import ParamVec
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import Imu, JointState, LaserScan, NavSatFix
 from std_msgs.msg import Float64
@@ -23,6 +24,8 @@ class WamvIO(Node):
         self._lock = threading.Lock()
         self._clock_changed = threading.Condition()
         self._sim_time = None
+        self._task_changed = threading.Condition()
+        self._task_status = {}
         self.num_lidar_sectors = num_lidar_sectors
         self.max_lidar_range = max_lidar_range
 
@@ -56,6 +59,34 @@ class WamvIO(Node):
         with self._clock_changed:
             self._sim_time = msg.clock.sec + msg.clock.nanosec * 1e-9
             self._clock_changed.notify_all()
+
+    def wait_for_task(self, task: str, timeout: float = 180.0) -> dict:
+        """Wait for the VRX scoring plugin to release the vessel."""
+        def task_info(msg):
+            fields = {param.name: param.value for param in msg.params}
+            if fields["name"].string_value != task:
+                return
+            with self._task_changed:
+                self._task_status = {
+                    "state": fields["state"].string_value,
+                    "elapsed": fields["elapsed_time"].double_value,
+                    "score": fields["score"].double_value,
+                }
+                self._task_changed.notify_all()
+
+        self.create_subscription(ParamVec, "/vrx/task/info", task_info, 10)
+        with self._task_changed:
+            if not self._task_changed.wait_for(
+                lambda: self._task_status.get("state") in ("running", "finished"), timeout
+            ):
+                raise RuntimeError(f"No running VRX {task} task on /vrx/task/info")
+            if self._task_status["state"] == "finished":
+                raise RuntimeError("VRX task already finished. Relaunch the world for a new trial.")
+            return self._task_status.copy()
+
+    def get_task_status(self) -> dict:
+        with self._task_changed:
+            return self._task_status.copy()
 
     def wait_sim_time(self, duration: float, timeout: float = 10.0) -> float:
         with self._clock_changed:

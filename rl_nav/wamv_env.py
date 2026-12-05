@@ -57,6 +57,7 @@ class WamvCurrentEnv(gym.Env):
         residual_scale: float = 0.3,
         start_pose: tuple[float, float, float, float] = (-532.0, 162.0, 0.1, 1.0),
         multitask_training: bool = False,
+        world_name: Optional[str] = None,
     ):
         super().__init__()
         self.dt = 1.0 / control_hz
@@ -83,7 +84,7 @@ class WamvCurrentEnv(gym.Env):
         self._spin_thread.start()
         self._closed = False
 
-        self.gz = GazeboVRXUtils()
+        self.gz = GazeboVRXUtils(world_name=world_name)
 
         # Action: [surge, turn, sway]. Transit uses the first two components.
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(3,), dtype=np.float32)
@@ -108,6 +109,7 @@ class WamvCurrentEnv(gym.Env):
         self._prev_residual = np.zeros_like(self._prev_action)
         self._last_nav = (0.0, 0.0, 0.0)  # (dist, heading_err, yaw_rate)
         self._current_xy = (0.0, 0.0)
+        self._clear_wrench_on_close = False
         self._step_count = 0
         self._station_yaw = None
 
@@ -226,12 +228,22 @@ class WamvCurrentEnv(gym.Env):
         self._prev_residual.fill(0.0)
         self._vel_ema = np.zeros(2, dtype=np.float32)
 
-        # 1. Stop thrusters, clear previous current, teleport WAM-V, and let residual momentum settle
-        self.node.stop()
-        self.gz.clear_current_wrench()
-        if not self.gz.set_pose(*self.start_pose):
-            raise RuntimeError("Could not reset the WAM-V pose")
-        self.node.wait_sim_time(2.0, timeout=120.0)
+        # Official scoring owns the vessel's initial pose and release clock.
+        official_task = options.get("official_task")
+        if official_task:
+            self._wait_for_sensors(timeout=180.0)
+            if self.max_current_speed > 0.0 and not self.gz.has_current_wrench():
+                raise RuntimeError("This VRX world has no persistent wrench subscriber. Use a current-enabled copy.")
+            self.node.stop()
+            status = self.node.wait_for_task(official_task)
+            print(f"VRX {official_task} running at {status['elapsed']:.1f} simulated seconds", flush=True)
+        else:
+            self.node.stop()
+            self.gz.clear_current_wrench()
+            self._clear_wrench_on_close = True
+            if not self.gz.set_pose(*self.start_pose):
+                raise RuntimeError("Could not reset the WAM-V pose")
+            self.node.wait_sim_time(2.0, timeout=120.0)
 
         self._wait_for_sensors()
         state = self.node.get_state()
@@ -266,6 +278,7 @@ class WamvCurrentEnv(gym.Env):
             fx, fy = self.gz.compute_current_force(self._current_xy)
             if not self.gz.apply_current_wrench(fx, fy):
                 raise RuntimeError("Could not apply the current wrench")
+            self._clear_wrench_on_close = True
         else:
             self._current_xy = (0.0, 0.0)
 
@@ -428,7 +441,8 @@ class WamvCurrentEnv(gym.Env):
         try:
             if rclpy.ok():
                 self.node.stop()
-            self.gz.clear_current_wrench()
+            if self._clear_wrench_on_close:
+                self.gz.clear_current_wrench()
         finally:
             self.executor.shutdown()
             self._spin_thread.join()
