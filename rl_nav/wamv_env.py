@@ -230,6 +230,7 @@ class WamvCurrentEnv(gym.Env):
 
         # Official scoring owns the vessel's initial pose and release clock.
         official_task = options.get("official_task")
+        self._official_wayfinding = official_task == "wayfinding"
         if official_task:
             self._wait_for_sensors(timeout=180.0)
             if self.max_current_speed > 0.0 and not self.gz.has_current_wrench():
@@ -315,6 +316,10 @@ class WamvCurrentEnv(gym.Env):
                 # Reduce the entire surge command during turns, including the PD contribution.
                 alignment = float(np.clip(math.cos(self._last_nav[1]) / 0.5, 0.0, 1.0))
                 surge = alignment * float(np.clip(pd[0] + 0.35 * smooth_res[0], 0.40, 1.0))
+                if self._official_wayfinding:
+                    # Brake on approach so the hull can turn inside the arrival radius.
+                    approach = float(np.clip((self._last_nav[0] - self.goal_radius) / 12.0, 0.0, 1.0))
+                    surge = min(surge, alignment * (0.10 + 0.90 * approach ** 2))
                 sway = 0.0
             else:
                 surge = float(np.clip(pd[0] + 0.18 * smooth_res[0], -0.60, 0.60))
@@ -349,7 +354,7 @@ class WamvCurrentEnv(gym.Env):
 
         # Store the body command after task limits and smoothing.
         self._prev_action = cmd.copy()
-        frame, dist, _ = self._build_frame(state, xy, self._vel_ema)
+        frame, dist, heading_error = self._build_frame(state, xy, self._vel_ema)
         self._history.append(frame)
 
         # --- Dense + Terminal Reward Shaping ---
@@ -376,6 +381,9 @@ class WamvCurrentEnv(gym.Env):
         success = False
         collision = False
         hold_step = 0.0
+        goal_index = self._goal_index
+        goal_xy = self._goal_xy
+        arrived = False
 
         if self._station_yaw is not None:
             # Transit and hold have separate clocks. A departure after arrival remains
@@ -400,6 +408,7 @@ class WamvCurrentEnv(gym.Env):
                   and self._elapsed >= self._station_transit_seconds):
                 truncated = True
         elif dist < self.goal_radius and self._goal_index + 1 == len(self._goals):
+            arrived = True
             reward += 100.0
             terminated = True
             success = True
@@ -410,6 +419,7 @@ class WamvCurrentEnv(gym.Env):
         elif self._step_count >= self.max_steps:
             truncated = True
         elif dist < self.goal_radius:
+            arrived = True
             self._leg_start = self._goal_xy
             self._goal_index += 1
             self._goal_xy = self._goals[self._goal_index]
@@ -432,6 +442,12 @@ class WamvCurrentEnv(gym.Env):
             "task": "stationkeeping" if yaw_error is not None else
                     ("wayfinding" if len(self._goals) > 1 else "waypoint"),
         }
+        if self._official_wayfinding:
+            info.update(
+                goal_index=goal_index, goal_xy=goal_xy, arrived=arrived,
+                left_thrust=left_thrust, right_thrust=right_thrust,
+                heading_error_rad=heading_error,
+            )
         return self._get_stacked_obs(), float(reward), terminated, truncated, info
 
     def close(self):

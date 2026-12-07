@@ -154,7 +154,7 @@ VRX_WORLD=stationkeeping_task bash rl_nav/launch_navigation.sh \
 ```
 
 ### Run Controller in Official Mode (Terminal 2)
-`--official` waits for the VRX task release without teleporting the vessel and exits cleanly when the native task reaches `finished`:
+Start the controller before launching the world to capture the task release at 0 simulated seconds. `--official` waits for release without teleporting the vessel and exits on controller completion or native `finished`. Official Wayfinding writes a seed-specific `*_telemetry.csv` with the active waypoint, arrival flag, elapsed time, ENU position and target, distance, thrust commands, and the latest native minimum pose errors. The controller reduces surge on approach and advances on entry into the 3 m radius.
 
 ```bash
 # Official Wayfinding (TD3 10k checkpoint)

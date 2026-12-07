@@ -4,7 +4,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from ros_gz_interfaces.msg import ParamVec
+from ros_gz_interfaces.msg import Float32Array, ParamVec
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import Imu, JointState, LaserScan, NavSatFix
 from std_msgs.msg import Float64
@@ -26,6 +26,7 @@ class WamvIO(Node):
         self._sim_time = None
         self._task_changed = threading.Condition()
         self._task_status = {}
+        self._wayfinding_min_errors = ()
         self.num_lidar_sectors = num_lidar_sectors
         self.max_lidar_range = max_lidar_range
 
@@ -75,6 +76,9 @@ class WamvIO(Node):
                 self._task_changed.notify_all()
 
         self.create_subscription(ParamVec, "/vrx/task/info", task_info, 10)
+        if task == "wayfinding":
+            self.create_subscription(Float32Array, "/vrx/wayfinding/min_errors",
+                                     self._wayfinding_errors_cb, 10)
         with self._task_changed:
             if not self._task_changed.wait_for(
                 lambda: self._task_status.get("state") in ("running", "finished"), timeout
@@ -87,6 +91,14 @@ class WamvIO(Node):
     def get_task_status(self) -> dict:
         with self._task_changed:
             return self._task_status.copy()
+
+    def _wayfinding_errors_cb(self, msg):
+        with self._task_changed:
+            self._wayfinding_min_errors = tuple(msg.data)
+
+    def get_wayfinding_min_errors(self):
+        with self._task_changed:
+            return self._wayfinding_min_errors
 
     def wait_sim_time(self, duration: float, timeout: float = 10.0) -> float:
         with self._clock_changed:
