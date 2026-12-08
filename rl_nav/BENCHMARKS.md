@@ -1,24 +1,8 @@
 ﻿# Residual TD3 multitask benchmark
 
-Run from the repository root in Ubuntu 24.04 under WSL. Launch Gazebo in
-one terminal and leave it running for training and evaluation.
-
-```bash
-bash rl_nav/launch_navigation.sh extra_gz_args:=--headless-rendering
-```
-
-In a second terminal, select the project Python environment and unified output
-directory.
-
-```bash
-export VRX_PYTHON="$PWD/../virtual-enviornments/linux_venv_20261113/bin/python"
-bash rl_nav/run_benchmarks.sh models/td3_stage_3
-```
-
-The workflow trains Stage 3 from scratch for 50,000 steps with streak stopping
-disabled. It saves the model and observation normalizer at 10,000-step
-intervals and at the end. Pass `--eval-only` after the output directory to
-evaluate the saved models. The report is written to `RESULTS.md`.
+Use the repository README for the direct simulator, training, and evaluation
+commands. Stage 3 trains for 50,000 steps with streak stopping disabled and
+saves model and normalizer pairs at 10,000-step intervals and at the end.
 
 ## Training curriculum
 

@@ -27,6 +27,8 @@ class WamvIO(Node):
         self._task_changed = threading.Condition()
         self._task_status = {}
         self._wayfinding_min_errors = ()
+        self._task_subscription = None
+        self._saw_task_preparation = False
         self.num_lidar_sectors = num_lidar_sectors
         self.max_lidar_range = max_lidar_range
 
@@ -61,29 +63,39 @@ class WamvIO(Node):
             self._sim_time = msg.clock.sec + msg.clock.nanosec * 1e-9
             self._clock_changed.notify_all()
 
-    def wait_for_task(self, task: str, timeout: float = 180.0) -> dict:
+    def wait_for_task(self, task: str, timeout: float = 180.0, fresh_release: bool = False) -> dict:
         """Wait for the VRX scoring plugin to release the vessel."""
         def task_info(msg):
             fields = {param.name: param.value for param in msg.params}
             if fields["name"].string_value != task:
                 return
             with self._task_changed:
+                state = fields["state"].string_value
+                if state in ("initial", "ready"):
+                    self._saw_task_preparation = True
                 self._task_status = {
-                    "state": fields["state"].string_value,
+                    "state": state,
                     "elapsed": fields["elapsed_time"].double_value,
                     "score": fields["score"].double_value,
                 }
                 self._task_changed.notify_all()
 
-        self.create_subscription(ParamVec, "/vrx/task/info", task_info, 10)
-        if task == "wayfinding":
-            self.create_subscription(Float32Array, "/vrx/wayfinding/min_errors",
-                                     self._wayfinding_errors_cb, 10)
         with self._task_changed:
+            self._task_status = {}
+            self._wayfinding_min_errors = ()
+            self._saw_task_preparation = False
+            if self._task_subscription is None:
+                self._task_subscription = self.create_subscription(
+                    ParamVec, "/vrx/task/info", task_info, 10
+                )
+                if task == "wayfinding":
+                    self.create_subscription(Float32Array, "/vrx/wayfinding/min_errors",
+                                             self._wayfinding_errors_cb, 10)
             if not self._task_changed.wait_for(
-                lambda: self._task_status.get("state") in ("running", "finished"), timeout
+                lambda: (not fresh_release or self._saw_task_preparation)
+                and self._task_status.get("state") in ("running", "finished"), timeout
             ):
-                raise RuntimeError(f"No running VRX {task} task on /vrx/task/info")
+                raise RuntimeError(f"No {'fresh ' if fresh_release else ''}VRX {task} release on /vrx/task/info")
             if self._task_status["state"] == "finished":
                 raise RuntimeError("VRX task already finished. Relaunch the world for a new trial.")
             return self._task_status.copy()

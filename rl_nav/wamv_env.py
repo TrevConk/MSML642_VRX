@@ -232,11 +232,13 @@ class WamvCurrentEnv(gym.Env):
         official_task = options.get("official_task")
         self._official_wayfinding = official_task == "wayfinding"
         if official_task:
-            self._wait_for_sensors(timeout=180.0)
+            self.node.stop()
+            status = self.node.wait_for_task(
+                official_task, fresh_release=options.get("fresh_official_release", False)
+            )
+            self._wait_for_sensors()
             if self.max_current_speed > 0.0 and not self.gz.has_current_wrench():
                 raise RuntimeError("This VRX world has no persistent wrench subscriber. Use a current-enabled copy.")
-            self.node.stop()
-            status = self.node.wait_for_task(official_task)
             print(f"VRX {official_task} running at {status['elapsed']:.1f} simulated seconds", flush=True)
         else:
             self.node.stop()
@@ -449,6 +451,12 @@ class WamvCurrentEnv(gym.Env):
                 heading_error_rad=heading_error,
             )
         return self._get_stacked_obs(), float(reward), terminated, truncated, info
+
+    def finish_official_trial(self):
+        self.node.stop()
+        if self._clear_wrench_on_close:
+            self.gz.clear_current_wrench()
+            self._clear_wrench_on_close = False
 
     def close(self):
         if self._closed:

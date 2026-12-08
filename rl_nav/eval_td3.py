@@ -1,6 +1,7 @@
 ﻿import argparse
 import csv
 import math
+import secrets
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -179,24 +180,27 @@ def main():
     parser.add_argument("--all-savepoints", action="store_true",
                         help="In paired mode, compare PD with all savepoints and the final model")
     parser.add_argument("--task", default="waypoint", choices=["waypoint", "wayfinding", "stationkeeping"])
-    parser.add_argument("--episodes", type=int)
+    parser.add_argument("--episodes", type=int,
+                        help="Trials per controller and current speed (project: 10, official: 1)")
     parser.add_argument("--current-speed", type=float, choices=(0.0, 0.6, 1.2))
     parser.add_argument("--official", action="store_true",
-                        help="Run one controller in a fresh official VRX world without teleporting")
+                        help="Use the native VRX spawn and scorer, with a fresh launch for each trial")
     parser.add_argument("--fixed-current", action="store_true", help="Use this magnitude in every episode")
     parser.add_argument("--sweep", action="store_true", help="Evaluate fixed 0.0, 0.6, and 1.2 m/s")
     parser.add_argument("--hold-seconds", type=float, default=30.0)
     parser.add_argument("--transit-seconds", type=float, default=60.0)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, help="First episode seed (random if omitted)")
     parser.add_argument("--no-residual", action="store_true", help="Match a model trained without PD")
     args = parser.parse_args()
     if args.episodes is None:
         args.episodes = 1 if args.official else 10
     if args.current_speed is None:
         args.current_speed = 0.0 if args.official else 1.2
-    if args.official and (args.task == "waypoint" or args.episodes != 1
+    if args.official and (args.task == "waypoint"
                           or args.controller == "paired" or args.sweep):
-        parser.error("--official requires one controller, one episode, and wayfinding or stationkeeping")
+        parser.error("--official requires one controller and wayfinding or stationkeeping")
+    if args.seed is not None and args.seed < 0:
+        parser.error("--seed must be non-negative")
     if (args.episodes < 1 or not math.isfinite(args.hold_seconds) or args.hold_seconds <= 0
             or not math.isfinite(args.transit_seconds) or args.transit_seconds <= 0):
         parser.error("use positive episodes, hold and transit durations")
@@ -206,6 +210,12 @@ def main():
         parser.error("--all-savepoints requires --controller paired")
     speeds = (0.0, 0.6, 1.2) if args.sweep else (args.current_speed,)
     options = task_options(args.task, args.hold_seconds, args.transit_seconds)
+    random_seed = args.seed is None
+    if random_seed:
+        args.seed = secrets.randbits(32)
+    seed_source = "randomly selected" if random_seed else "specified"
+    print(f"Base seed: {args.seed} ({seed_source}); "
+          f"episode seeds: {args.seed} through {args.seed + args.episodes - 1}", flush=True)
     if args.official:
         options["official_task"] = args.task
     output = args.output_dir or (Path("validation/official") if args.official else args.model_dir)
@@ -258,6 +268,12 @@ def main():
             run_tag = f"{stem}_sweep" if args.sweep else f"{stem}_c{speed:g}"
             episodes = []
             for seed in range(args.seed, args.seed + args.episodes):
+                if args.official and episodes:
+                    env.finish_official_trial()
+                    input(f"Stop Gazebo in Terminal 1, then press Enter here before launching "
+                          f"the next world for seed {seed}: ")
+                    print("Launch a fresh copy of the same world in Terminal 1 now.", flush=True)
+                    config["fresh_official_release"] = True
                 pair = []
                 for controller, predict in predictors.items():
                     result = run_episode(env, predict, seed, config)
