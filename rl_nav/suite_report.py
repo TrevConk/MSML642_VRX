@@ -11,7 +11,7 @@ IDENTIFIERS = ("controller", "checkpoint", "task", "official", "current_speed_mp
 METRICS = ("success", "collision", "steps", "sim_seconds", "initial_dist_m", "final_dist_m",
            "mean_cte_m", "first_30s_rms_m", "rms_position_error_m", "hold_rms_position_error_m",
            "hold_mean_heading_error_deg", "hold_completed", "reward", "official_state",
-           "official_elapsed_s", "official_score")
+           "official_release_elapsed_s", "official_elapsed_s", "official_score")
 
 
 def read_trials(root, base_seed):
@@ -88,6 +88,14 @@ def main():
         parser.error("No completed rollouts found")
     if args.expected_trials is not None and len(trials) != args.expected_trials:
         parser.error(f"Expected {args.expected_trials} trials, found {len(trials)}")
+    if args.complete and any(
+        row["official"] and (row.get("official_state") != "finished" or
+                            not row.get("official_release_elapsed_s") or
+                            not 0 <= float(row["official_release_elapsed_s"]) <= 1.0 or
+                            not row.get("official_score"))
+        for row in trials
+    ):
+        parser.error("Official trials must start at VRX release and record a finished native score")
     extra_columns = sorted(set().union(*(row.keys() for row in trials)) - set(IDENTIFIERS + METRICS))
     temporary = args.root / ".all_trials_summary.csv.tmp"
     with temporary.open("w", newline="", encoding="utf-8") as handle:

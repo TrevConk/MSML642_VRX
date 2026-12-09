@@ -295,6 +295,8 @@ class WamvCurrentEnv(gym.Env):
             status = self.node.wait_for_task(
                 official_task, fresh_release=options.get("fresh_official_release", False)
             )
+            if options.get("fresh_official_release") and status["elapsed"] > 1.0:
+                raise RuntimeError(f"Missed the VRX release by {status['elapsed']:.1f} simulated seconds")
             self._wait_for_sensors()
             if self.max_current_speed > 0.0 and not self.gz.has_current_wrench():
                 raise RuntimeError("This VRX world has no persistent wrench subscriber. Use a current-enabled copy.")
@@ -361,6 +363,8 @@ class WamvCurrentEnv(gym.Env):
             "initial_dist_m": init_dist,
             "reset_attempts": reset_attempts,
         }
+        if official_task:
+            info["official_release_elapsed_s"] = status["elapsed"]
         return self._get_stacked_obs(), info
 
     def step(self, action):

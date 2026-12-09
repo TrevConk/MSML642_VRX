@@ -125,7 +125,8 @@ def run_episode(env, predict, seed, options):
             )
     if official_status:
         metrics.update(official_state=official_status["state"], official_elapsed_s=official_status["elapsed"],
-                       official_score=official_status["score"])
+                       official_score=official_status["score"],
+                       official_release_elapsed_s=reset["official_release_elapsed_s"])
     reset["path_time_s"] = np.r_[0.0, np.cumsum(durations)]
     if telemetry:
         reset["telemetry"] = telemetry
@@ -204,6 +205,8 @@ def main():
                         help="Use the native VRX spawn and scorer, with a fresh launch for each trial")
     parser.add_argument("--official-full-window", action="store_true",
                         help="Collect the native score at the end of the official scoring window")
+    parser.add_argument("--official-fresh-start", action="store_true",
+                        help="Start the evaluator before launching Gazebo and require a fresh VRX release")
     parser.add_argument("--official-comparison-dir", type=Path,
                         help="Share trajectories across separate official PD and TD3 launches")
     parser.add_argument("--fixed-current", action="store_true", help="Use this magnitude in every episode")
@@ -229,6 +232,8 @@ def main():
         parser.error("--official-comparison-dir requires --official")
     if args.official_full_window and not args.official:
         parser.error("--official-full-window requires --official")
+    if args.official_fresh_start and not args.official:
+        parser.error("--official-fresh-start requires --official")
     if args.resume_project_batch and (args.official or args.sweep or args.controller != "paired"):
         parser.error("--resume-project-batch requires a single-speed paired project evaluation")
     if args.seed is not None and args.seed < 0:
@@ -254,6 +259,7 @@ def main():
     if args.official:
         options["official_task"] = args.task
         options["official_full_window"] = args.official_full_window
+        options["fresh_official_release"] = args.official_fresh_start
     output = args.output_dir or (Path("validation/official") if args.official else args.model_dir)
     output.mkdir(parents=True, exist_ok=True)
     png_dir = output / "png"

@@ -29,6 +29,7 @@ BASE_MODEL_DIR="${BASE_MODEL_DIR:-models/td3_stage_3}"
 OUT_ROOT="${OUT_ROOT:-validation/full_suite}"
 CONTROLLER_PROFILE="${CONTROLLER_PROFILE:-baseline}"
 RESUME_PROJECT_VAL="${RESUME_PROJECT_VAL:-false}"
+RESUME_OFFICIAL_VAL="${RESUME_OFFICIAL_VAL:-false}"
 
 MODEL_DIRS=(
   "${BASE_MODEL_DIR}/savepoints/step_10000"
@@ -52,7 +53,15 @@ export OPENBLAS_NUM_THREADS=1
 export GZ_SIM_RESOURCE_PATH="$PWD/rl_nav/worlds:$PWD/src/vrx/vrx_gz/models:$PWD/src/vrx/vrx_urdf/vrx_gazebo/models:$PWD/src/vrx/vrx_urdf:$PWD/install/share:$PWD/install/wamv_description/share:$PWD/install/wamv_gazebo/share:${GZ_SIM_RESOURCE_PATH:-}"
 
 mkdir -p "$(dirname -- "$OUT_ROOT")"
-if [[ "$RESUME_PROJECT_VAL" == "true" ]]; then
+if [[ "$RESUME_OFFICIAL_VAL" == "true" ]]; then
+  if [[ "$RUN_OFFICIAL_VAL" != "true" || ! -d "$OUT_ROOT/project" || -e "$OUT_ROOT/official" ]]; then
+    echo "Official resume requires completed project outputs and a fresh official directory." >&2
+    exit 2
+  fi
+  project_trials=$(((${#MODEL_DIRS[@]} + 1) * ${#CURRENT_SPEEDS[@]} *
+    (PROJ_WAYPOINT_EPISODES + PROJ_WAYFINDING_EPISODES + PROJ_STATIONKEEPING_EPISODES)))
+  python -m rl_nav.suite_report "$OUT_ROOT" --base-seed "$SEED" --expected-trials "$project_trials"
+elif [[ "$RESUME_PROJECT_VAL" == "true" ]]; then
   if [[ "$RUN_OFFICIAL_VAL" != "false" || ! -d "$OUT_ROOT/project" ]]; then
     echo "Project resume requires an existing project output directory and RUN_OFFICIAL_VAL=false." >&2
     exit 2
@@ -62,8 +71,13 @@ else
 fi
 TMP_WORK_DIR="$(mktemp -d)"
 GZ_PID=""
+TRIAL_PID=""
 
 cleanup() {
+  if [[ -n "$TRIAL_PID" ]]; then
+    kill "$TRIAL_PID" 2>/dev/null || true
+    wait "$TRIAL_PID" 2>/dev/null || true
+  fi
   stop_gazebo
   rm -rf "$TMP_WORK_DIR"
 }
@@ -162,7 +176,7 @@ seed_args=(--seed "$SEED")
 # ==============================================================================
 # PART 1: PROJECT VALIDATION (0.0, 0.6, and 1.2 m/s across all checkpoints)
 # ==============================================================================
-if [[ "$RUN_PROJECT_VAL" == "true" ]]; then
+if [[ "$RUN_PROJECT_VAL" == "true" && "$RESUME_OFFICIAL_VAL" != "true" ]]; then
   launch_gazebo "sydney_regatta_rl"
   for speed in "${CURRENT_SPEEDS[@]}"; do
     out_dir="${OUT_ROOT}/project/speed_${speed}"
@@ -203,6 +217,32 @@ if [[ "$RUN_OFFICIAL_VAL" == "true" ]]; then
   python3 -m rl_nav.prepare_official_world wayfinding "$TMP_WORK_DIR"
   python3 -m rl_nav.prepare_official_world stationkeeping "$TMP_WORK_DIR"
 
+  run_official_trial() {
+    local world="$1" output="$2" started_at=$SECONDS
+    shift 2
+    mkdir -p "$output"
+    echo "[OFFICIAL] Preparing evaluator for $output"
+    python -u -m rl_nav.eval_td3 --official --official-full-window --official-fresh-start \
+      --output-dir "$output" "$@" >"$output/evaluator.log" 2>&1 &
+    TRIAL_PID=$!
+    until grep -q '^Starting ' "$output/evaluator.log"; do
+      if ! kill -0 "$TRIAL_PID" 2>/dev/null || ((SECONDS - started_at >= 180)); then
+        cat "$output/evaluator.log" >&2
+        echo "Official evaluator did not become ready: $output" >&2
+        return 1
+      fi
+      sleep 1
+    done
+    launch_gazebo "$world"
+    if ! wait "$TRIAL_PID"; then
+      cat "$output/evaluator.log" >&2
+      return 1
+    fi
+    TRIAL_PID=""
+    cat "$output/evaluator.log"
+    stop_gazebo
+  }
+
   run_official_task() {
     local task="$1" num_episodes="$2" stock_world="$3" wrench_world="$4"
     local speed ep model_dir checkpoint world
@@ -217,23 +257,18 @@ if [[ "$RUN_OFFICIAL_VAL" == "true" ]]; then
       for ((ep=0; ep<num_episodes; ep++)); do
         local seed="$((10#$SEED + ep))"
         local scenario="${OUT_ROOT}/official/speed_${speed}/${task}"
-        launch_gazebo "$world"
-        python -u -m rl_nav.eval_td3 --official --official-full-window --task "$task" --controller pd --episodes 1 \
+        run_official_trial "$world" "$scenario/pd/ep_${ep}" --task "$task" --controller pd --episodes 1 \
           --controller-profile "$CONTROLLER_PROFILE" \
           --seed "$seed" "${current_args[@]}" --official-comparison-dir "$scenario/comparison" \
-          --transit-seconds "$TRANSIT_SECONDS" --hold-seconds "$HOLD_SECONDS" \
-          --output-dir "$scenario/pd/ep_${ep}"
-        stop_gazebo
+          --transit-seconds "$TRANSIT_SECONDS" --hold-seconds "$HOLD_SECONDS"
         for model_dir in "${MODEL_DIRS[@]}"; do
           checkpoint="$(basename "$model_dir")"
           [[ "$model_dir" == "$BASE_MODEL_DIR" ]] && checkpoint="final"
-          launch_gazebo "$world"
-          python -u -m rl_nav.eval_td3 --official --official-full-window --task "$task" --controller td3 --episodes 1 \
+          run_official_trial "$world" "$scenario/td3/$checkpoint/ep_${ep}" --task "$task" --controller td3 --episodes 1 \
             --controller-profile "$CONTROLLER_PROFILE" \
             --seed "$seed" "${current_args[@]}" --official-comparison-dir "$scenario/comparison" \
             --transit-seconds "$TRANSIT_SECONDS" --hold-seconds "$HOLD_SECONDS" \
-            --model-dir "$model_dir" --output-dir "$scenario/td3/$checkpoint/ep_${ep}"
-          stop_gazebo
+            --model-dir "$model_dir"
         done
         python -m rl_nav.suite_report "$OUT_ROOT" --base-seed "$SEED"
       done
