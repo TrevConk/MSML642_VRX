@@ -47,6 +47,9 @@ class TrainingProgressCallback(BaseCallback):
                   f"outcome={info['termination_reason']} len={episode['l']} return={episode['r']:.2f} "
                   f"recent={passed}/{len(window)} mean_return={mean_return:.2f} "
                   f"terrain={terrain} timeouts={timeouts}", flush=True)
+            if not info["success"]:
+                print(f"[Failure] goal_xy={info['goal_xy'].tolist()} xy={info['xy'].tolist()} "
+                      f"current_mps={info['hidden_current_xy']} yaw_error={info['yaw_error']}", flush=True)
         return True
 
 

@@ -208,8 +208,12 @@ class WamvCurrentEnv(gym.Env):
         angle = float(self.np_random.uniform(-math.pi, math.pi))
         if task == "stationkeeping":
             distance = float(self.np_random.uniform(0.5, 8.0))
+            north = distance * math.sin(angle)
+            if self.reliability_controller:
+                # The project training spawn borders the southern shallow bank.
+                north = abs(north)
             return {
-                "local_targets": [(distance * math.cos(angle), distance * math.sin(angle))],
+                "local_targets": [(distance * math.cos(angle), north)],
                 "station_yaw": float(self.np_random.uniform(-math.pi, math.pi)),
                 "station_seconds": 30.0,
                 "station_transit_seconds": 60.0 if self.reliability_controller else 0.0,
