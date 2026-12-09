@@ -4,7 +4,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from ros_gz_interfaces.msg import Float32Array, ParamVec
+from ros_gz_interfaces.msg import Contacts, Float32Array, ParamVec
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import Imu, JointState, LaserScan, NavSatFix
 from std_msgs.msg import Float64
@@ -29,6 +29,8 @@ class WamvIO(Node):
         self._wayfinding_min_errors = ()
         self._task_subscription = None
         self._saw_task_preparation = False
+        self._terrain_contact_time = None
+        self._hull_grounded = False
         self.num_lidar_sectors = num_lidar_sectors
         self.max_lidar_range = max_lidar_range
 
@@ -37,6 +39,8 @@ class WamvIO(Node):
             "lon": None,
             "yaw_rad": None,
             "yaw_rate": 0.0,
+            "gps_stamp": None,
+            "imu_stamp": None,
             "thruster_angles": None,
             "lidar_sectors": np.ones(num_lidar_sectors, dtype=np.float32),
             "min_lidar_dist": max_lidar_range,
@@ -51,6 +55,7 @@ class WamvIO(Node):
         self.create_subscription(Imu, "/wamv/sensors/imu/imu/data", self._imu_cb, qos_profile_sensor_data)
         self.create_subscription(Clock, "/clock", self._clock_cb, qos_profile_sensor_data)
         self.create_subscription(JointState, "/wamv/joint_states", self._joint_cb, qos_profile_sensor_data)
+        self.create_subscription(Contacts, "/vrx/contacts", self._contacts_cb, qos_profile_sensor_data)
         self.create_subscription(
             LaserScan, "/wamv/sensors/lidars/lidar_wamv_sensor/scan", self._lidar_cb, qos_profile_sensor_data
         )
@@ -104,6 +109,13 @@ class WamvIO(Node):
         with self._task_changed:
             return self._task_status.copy()
 
+    def wait_for_native_finish(self, timeout: float = 600.0) -> dict:
+        """Wait for the official scorer to publish its final result."""
+        with self._task_changed:
+            if not self._task_changed.wait_for(lambda: self._task_status.get("state") == "finished", timeout):
+                raise RuntimeError("Official VRX scorer did not reach finished")
+            return self._task_status.copy()
+
     def _wayfinding_errors_cb(self, msg):
         with self._task_changed:
             self._wayfinding_min_errors = tuple(msg.data)
@@ -125,12 +137,33 @@ class WamvIO(Node):
         with self._lock:
             self.state["lat"] = msg.latitude
             self.state["lon"] = msg.longitude
+            self.state["gps_stamp"] = (msg.header.stamp.sec, msg.header.stamp.nanosec)
 
     def _imu_cb(self, msg: Imu):
         q = msg.orientation
         with self._lock:
             self.state["yaw_rad"] = quat_to_yaw(q.x, q.y, q.z, q.w)
             self.state["yaw_rate"] = msg.angular_velocity.z
+            self.state["imu_stamp"] = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+
+    def _contacts_cb(self, msg: Contacts):
+        for contact in msg.contacts:
+            names = (contact.collision1.name, contact.collision2.name)
+            if not any(name.startswith("wamv::wamv/base_link::") for name in names):
+                continue
+            if not any(name.startswith("sydneyregatta::") for name in names):
+                continue
+            stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            with self._lock:
+                if self._terrain_contact_time is not None and 0.0 < stamp - self._terrain_contact_time <= 0.25:
+                    self._hull_grounded = True
+                self._terrain_contact_time = stamp
+            break
+
+    def clear_hull_contact(self):
+        with self._lock:
+            self._terrain_contact_time = None
+            self._hull_grounded = False
 
     def _joint_cb(self, msg: JointState):
         positions = dict(zip(msg.name, msg.position))
@@ -174,6 +207,9 @@ class WamvIO(Node):
                 "lon": self.state["lon"],
                 "yaw_rad": self.state["yaw_rad"],
                 "yaw_rate": self.state["yaw_rate"],
+                "gps_stamp": self.state["gps_stamp"],
+                "imu_stamp": self.state["imu_stamp"],
+                "hull_grounded": self._hull_grounded,
                 "thruster_angles": self.state["thruster_angles"],
                 "lidar_sectors": self.state["lidar_sectors"].copy(),
                 "min_lidar_dist": self.state["min_lidar_dist"],

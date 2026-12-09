@@ -28,3 +28,6 @@ __pycache__/
 /models/td3_stage_3/eval/*
 !/models/td3_stage_3/eval/*.csv
 !/models/td3_stage_3/eval/*.png
+!/models/td3_stage_3/eval/png/
+/models/td3_stage_3/eval/png/*
+!/models/td3_stage_3/eval/png/*.png

@@ -40,6 +40,8 @@ def check_pairs(episodes, speeds, count, controllers):
         if len(currents) != 1 or any(not math.isclose(float(r["current_mps"]), point[0])
                                      for r in pair.values()):
             raise ValueError(f"Inconsistent current in scenario {point}")
+        if len({(r.get("route_gps"), r.get("route_enu_m")) for r in pair.values()}) != 1:
+            raise ValueError(f"Inconsistent waypoint route in scenario {point}")
 
 
 def result_lines(root, task, spec, controllers):
@@ -78,11 +80,12 @@ def result_lines(root, task, spec, controllers):
         values.append(format_metric(row, "reward"))
         yield "| " + " | ".join(values) + " |"
     yield ""
-    yield (f"[Episode CSV](eval/{stem}_episodes.csv) · "
-           f"[Summary CSV](eval/{stem}_summary.csv) · " + " · ".join(
-               f"[{speed:g} m/s trajectories](eval/{task}_paired_fixed_c{speed:g}.png)"
-               for speed in speeds
-           ))
+    links = [f"[Episode CSV](eval/{stem}_episodes.csv)", f"[Summary CSV](eval/{stem}_summary.csv)"]
+    if any((root / "eval/png").glob(f"{task}_*.png")):
+        links.append("[Individual trajectory PNGs](eval/png/)")
+    else:
+        links.extend(f"[{speed:g} m/s trajectories](eval/{task}_paired_fixed_c{speed:g}.png)" for speed in speeds)
+    yield " · ".join(links)
     yield ""
 
 
@@ -121,8 +124,8 @@ def main():
         "",
         "Waypoint scenarios use seeds 42–51 at each of three fixed current speeds. "
         "Wayfinding and Station Keeping use seeds 42–46 at 1.2 m/s. Each seed matches the goal "
-        "scenario and horizontal current vector across all controllers. The core benchmarks use "
-        "the bundled VRX targets and project scoring in Sydney Regatta.",
+        "scenario and horizontal current vector across all controllers. The core benchmarks "
+        "use project scoring in Sydney Regatta. Wayfinding uses seeded routes or the VRX reference course.",
         "",
         "Station Keeping allows 60 simulated seconds to enter the 3 m target zone. "
         "The next 30 seconds define the hold, including excursions after arrival. Success requires "

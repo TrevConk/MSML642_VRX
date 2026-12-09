@@ -113,10 +113,13 @@ class GazeboVRXUtils:
         return self._run_gz(cmd)
 
     def has_current_wrench(self) -> bool:
-        result = subprocess.run(
-            ["gz", "topic", "-i", "-t", f"/world/{self.world_name}/wrench/persistent"],
-            capture_output=True, text=True, timeout=10.0, check=False,
-        )
+        try:
+            result = subprocess.run(
+                ["gz", "topic", "-i", "-t", f"/world/{self.world_name}/wrench/persistent"],
+                capture_output=True, text=True, timeout=10.0, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False
         return any(
             "gz.msgs.EntityWrench" in line
             for line in result.stdout.partition("Subscribers")[2].splitlines()

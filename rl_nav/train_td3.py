@@ -132,6 +132,8 @@ def main():
     parser.add_argument("--target-streak", type=int, help="Stop after N consecutive successes (Stage 3 default: 0)")
     parser.add_argument("--min-timesteps", type=int, default=2000, help="Minimum steps before streak can stop training")
     parser.add_argument("--no-residual", action="store_true", help="Disable PD base controller")
+    parser.add_argument("--controller-profile", choices=("baseline", "reliability"), default="baseline",
+                        help="Use the same controller profile as the selected evaluation ablation")
     args = parser.parse_args()
     if args.timesteps is None:
         args.timesteps = 50000 if args.stage == 3 else 100000
@@ -146,7 +148,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     def make_env():
-        env = WamvCurrentEnv(**cfg, use_residual=not args.no_residual)
+        env = WamvCurrentEnv(**cfg, use_residual=not args.no_residual,
+                            reliability_controller=args.controller_profile == "reliability")
         return Monitor(env, filename=os.path.join(tmp_dir, "monitor.csv"),
                        info_keywords=("task", "success", "collision"))
 

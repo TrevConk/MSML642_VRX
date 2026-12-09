@@ -142,7 +142,7 @@ python -m rl_nav.eval_td3 --task waypoint --controller paired --all-savepoints \
   --sweep --episodes 10 --seed 42 --model-dir "$MODEL" --output-dir "$OUT"
 
 python -m rl_nav.eval_td3 --task wayfinding --controller paired --all-savepoints \
-  --current-speed 1.2 --fixed-current --episodes 5 --seed 42 \
+  --fixed-wayfinding-route --current-speed 1.2 --fixed-current --episodes 5 --seed 42 \
   --model-dir "$MODEL" --output-dir "$OUT"
 
 python -m rl_nav.eval_td3 --task stationkeeping --controller paired --all-savepoints \
@@ -150,7 +150,7 @@ python -m rl_nav.eval_td3 --task stationkeeping --controller paired --all-savepo
   --transit-seconds 60 --hold-seconds 30 --model-dir "$MODEL" --output-dir "$OUT"
 ```
 
-Each command writes episode and summary CSVs and trajectory PNGs. Waypoint and Wayfinding plots show the targets, controller paths, and any current arrow. Station Keeping plots show the 3 m target boundary, first entry, and scored hold. To regenerate the published checkpoint report, run those three evaluations with `OUT="$MODEL/eval"`, then run `python -m rl_nav.checkpoint_report "$MODEL"`. This overwrites the corresponding report inputs and regenerates `"$MODEL/RESULTS.md"`.
+Each command writes episode and summary CSVs and one PNG per controller and episode under the output directory's `png/` folder. Paired evaluation also writes a `pd_vs_...` overlay for each TD3 model and seed. Filenames include the task, controller or checkpoint, current setting, and seed. Waypoint and Wayfinding plots show the targets, vessel path, and any current arrow. Both Wayfinding modes reduce thrust near each target so the vessel can turn into the 3 m arrival radius. Wayfinding also writes telemetry per controller and seed. Station Keeping plots show the 3 m target boundary, first entry, and scored hold. To regenerate the checkpoint report, run those three evaluations with `OUT="$MODEL/eval"`, then run `python -m rl_nav.checkpoint_report "$MODEL"`.
 
 ### Run official VRX validation
 
@@ -166,13 +166,32 @@ python -m rl_nav.eval_td3 --official --task stationkeeping --controller td3 \
   --episodes 1 --seed 42 --model-dir "$MODEL" --output-dir validation/official
 ```
 
-For more than one official episode, the evaluator pauses between trials. **Stop Gazebo in Terminal 1, press Enter in Terminal 2, then relaunch the same world in Terminal 1.** Repeat when prompted. Each episode needs a fresh native scorer. The evaluator writes one combined episode CSV, summary CSV, and trajectory plot for the batch. Official Wayfinding also writes one telemetry CSV per seed with per-step thrust, waypoint arrivals, and the native minimum pose errors. CSVs capture the latest native score seen when the controller stops. Use `/vrx/task/info` to watch the scorer through its own `finished` state.
+For more than one official episode, the evaluator pauses between trials. **Stop Gazebo in Terminal 1, press Enter in Terminal 2, then relaunch the same world in Terminal 1.** Repeat when prompted. Each episode needs a fresh native scorer. The evaluator writes a combined episode CSV and summary CSV, plus one trajectory PNG per episode under `png/`. Official Wayfinding also writes one telemetry CSV per seed with per-step thrust, waypoint arrivals, and native minimum pose errors. CSVs capture the latest native score seen when the controller stops. Use `/vrx/task/info` to watch the scorer through its own `finished` state.
+
+For a manual official overlay, run PD first and TD3 second in fresh worlds with the same seed and current settings. Pass the same `--official-comparison-dir validation/official/comparison` to both commands. The overlay is saved in the TD3 output's `png/` folder. The full validation script passes this option automatically.
+
+The full validation script also uses `--official-full-window` and captures the native score at `finished`. Station Keeping continues controlling during that window. Its project pass still uses the first 30 seconds after arrival and the 60-second entry deadline.
 
 ### Episode counts and seeds
 
 - `--episodes N` means N trials per controller and current speed. The defaults are **10** for project validation and **1** for official validation.
 - Omit `--seed` to pick a random starting seed. The evaluator prints it and records each episode seed in the CSV. Pass the printed value as `--seed` to reproduce the episode sequence.
-- `--seed 42 --episodes 5` uses 42 through 46. A paired comparison reuses each seed across controllers. Stock official worlds have fixed task geometry and no injected current, so changing the evaluator seed alone does not change their course or spawn.
+- `--seed 42 --episodes 5` uses 42 through 46. Project Wayfinding samples three fresh 15–35 m legs starting at the project spawn. Each leg heads generally north into open water. A paired comparison uses the same GPS targets and current vector for each controller at a given seed and current setting. The episode CSV records the exact GPS targets and the generated east/north coordinates in metres relative to the nominal spawn. Use `--fixed-wayfinding-route` for the original course from the published project benchmark. Official Wayfinding uses the native scorer's fixed course.
+
+## Run the full checkpoint suite
+
+Use a completed model directory containing the final model and all five savepoints. The runner launches the simulators itself, so close any simulator using the same ROS domain first.
+
+```bash
+BASE_MODEL_DIR=models/td3_stage_3_rand_wf OUT_ROOT=validation/rand_wf_suite \
+  SEED=144 bash run_full_validation.sh
+```
+
+`OUT_ROOT` must be a new directory. The suite runs one PD baseline for each scenario per validation mode and compares it against all six TD3 models. It writes `all_trials_summary.csv` and `suite_report.md` to the output root and leaves the per-run CSVs and plots in their own folders.
+
+Project resets verify that GPS and IMU have advanced and that the vessel has settled. If verification still fails after three attempts, the full runner restarts Gazebo once and resumes the same batch from completed rows. Infrastructure errors are logged separately. A confirmed hull–terrain contact terminates the episode with a collision penalty.
+
+For a controller ablation, run the same paired task, seed, and current twice into different directories. Use `--controller-profile baseline` for the existing control law and `--controller-profile reliability` for the near-goal thrust recovery, southern-bank steering guard, and bounded Station Keeping hold compensation. Project Waypoint and Wayfinding use one-leg and three-leg variants of the same seeded northbound corridor. The corridor is provisional until its turn clearance is surveyed. Reset verification also checks that both thrusters have returned to their forward azimuth.
 
 ## Terminal 3 — Optional topic checks
 
