@@ -283,6 +283,8 @@ class WamvCurrentEnv(gym.Env):
         self._prev_residual.fill(0.0)
         self._vel_ema = np.zeros(2, dtype=np.float32)
         self._station_integral = np.zeros(2, dtype=np.float32)
+        self._recovering_north = False
+        self._transit_yaw_rate = 0.0
         reset_attempts = 0
 
         # Official scoring owns the vessel's initial pose and release clock.
@@ -370,18 +372,25 @@ class WamvCurrentEnv(gym.Env):
     def _project_transit_command(self, residual: np.ndarray) -> tuple[float, float]:
         dist, _, yaw_rate = self._last_nav
         yaw = self._nav_yaw
+        self._transit_yaw_rate = 0.65 * self._transit_yaw_rate + 0.35 * float(np.clip(yaw_rate, -1.5, 1.5))
         bow = np.array([math.cos(yaw), math.sin(yaw)])
         velocity = self._vel_ema
         direction = (self._goal_xy - self._prev_xy) / max(dist, 1e-6)
         speed = float(np.clip(0.9 + 0.20 * (dist - self.goal_radius), 0.65, 3.0))
         desired_velocity = speed * direction
 
-        # Allow for momentum before reaching the bank; LiDAR can miss shallow terrain.
+        # Turn into open water before the hull reaches shallows that LiDAR can miss.
         north = self.start_pose[1] + self._prev_xy[1]
         predicted_north = north + 2.0 * min(float(velocity[1]), 0.0)
-        clearance = float(np.clip((171.0 - predicted_north) / 8.0, 0.0, 1.0))
-        if clearance:
-            desired_velocity[1] = max(desired_velocity[1], 1.5 * clearance)
+        if predicted_north < 168.0:
+            self._recovering_north = True
+        elif north >= 172.0:
+            self._recovering_north = False
+        if self._recovering_north:
+            error = wrap_angle(math.pi / 2 - yaw)
+            surge = max(0.0, bow[1]) ** 2 * float(np.clip(0.24 + 0.40 * (1.5 - velocity[1]), 0.0, 0.75))
+            turn = float(np.clip(0.80 * error - 0.30 * self._transit_yaw_rate, -0.40, 0.40))
+            return surge, 0.5 * (float(self._prev_action[1]) + turn)
 
         # Aim into lateral slip while controlling speed independently along the bow.
         course = desired_velocity / max(float(np.linalg.norm(desired_velocity)), 1e-6)
@@ -390,13 +399,15 @@ class WamvCurrentEnv(gym.Env):
         heading_error = wrap_angle(math.atan2(aim[1], aim[0]) - yaw)
         alignment = max(0.0, math.cos(heading_error))
         forward_speed = float(velocity @ bow)
-        authority = (1.0 - clearance) * float(np.clip((dist - 6.0) / 12.0, 0.0, 1.0))
+        authority = float(np.clip((dist - 6.0) / 12.0, 0.0, 1.0))
         approach_alignment = alignment * (authority + (1.0 - authority) * alignment)
         surge = 0.34 * (float(desired_velocity @ bow) * approach_alignment - forward_speed)
         surge += approach_alignment * (0.12 + 0.15 * authority * float(residual[0]))
-        turn = (1.20 + 0.25 * authority) * heading_error - 0.55 * yaw_rate
-        turn += 0.18 * authority * float(residual[1])
-        return float(np.clip(surge, -0.40, 0.85)), float(np.clip(turn, -0.75, 0.75))
+        turn = 0.85 * heading_error - 0.35 * self._transit_yaw_rate
+        turn += 0.12 * authority * float(residual[1])
+        turn_limit = 0.28 + 0.17 * authority
+        turn = float(np.clip(turn, -turn_limit, turn_limit))
+        return float(np.clip(surge, -0.40, 0.85)), 0.5 * (float(self._prev_action[1]) + turn)
 
     def step(self, action):
         self._step_count += 1
