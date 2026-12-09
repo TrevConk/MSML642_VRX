@@ -165,7 +165,7 @@ def main():
     parser.add_argument("--target-streak", type=int, help="Stop after N consecutive successes (Stage 3 default: 0)")
     parser.add_argument("--min-timesteps", type=int, default=2000, help="Minimum steps before streak can stop training")
     parser.add_argument("--no-residual", action="store_true", help="Disable PD base controller")
-    parser.add_argument("--controller-profile", choices=("baseline", "reliability"), default="baseline",
+    parser.add_argument("--controller-profile", choices=("baseline", "reliability"), default="reliability",
                         help="Use the same controller profile as the selected evaluation ablation")
     args = parser.parse_args()
     if args.timesteps is None:

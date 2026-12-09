@@ -7,8 +7,9 @@ from pathlib import Path
 from statistics import mean
 
 
-IDENTIFIERS = ("controller", "checkpoint", "task", "official", "current_speed_mps", "seed", "episode")
-METRICS = ("success", "collision", "steps", "sim_seconds", "initial_dist_m", "final_dist_m",
+IDENTIFIERS = ("controller", "checkpoint", "task", "official", "regime_mps", "current_mode",
+               "current_speed_mps", "seed", "episode")
+METRICS = ("success", "collision", "steps", "sim_seconds", "wall_seconds", "path_length_m", "initial_dist_m", "final_dist_m",
            "mean_cte_m", "first_30s_rms_m", "rms_position_error_m", "hold_rms_position_error_m",
            "hold_mean_heading_error_deg", "hold_completed", "reward", "official_state",
            "official_release_elapsed_s", "official_elapsed_s", "official_score")
@@ -19,16 +20,19 @@ def read_trials(root, base_seed):
     seen = set()
     for path in sorted(root.glob("**/*_episodes.csv")):
         relative = path.relative_to(root)
-        official = relative.parts[0] == "official"
+        parts = relative.parts[2:] if relative.parts[0] == "workers" else relative.parts
+        official = parts[0] == "official"
         with path.open(newline="", encoding="utf-8") as handle:
             for source in csv.DictReader(handle):
                 label = source["controller"]
                 checkpoint = ""
                 if label != "pd":
-                    checkpoint = relative.parts[4] if official else label
+                    checkpoint = parts[4] if official else source.get("checkpoint") or label
                 row = dict(
                     controller="pd" if label == "pd" else "td3", checkpoint=checkpoint,
-                    task=source["task"], official=official, current_speed_mps=float(source["regime_mps"]),
+                    task=source["task"], official=official, regime_mps=float(source["regime_mps"]),
+                    current_mode="fixed" if official or source["fixed_current"] == "True" else "sampled",
+                    current_speed_mps=float(source["current_mps"]),
                     seed=int(source["seed"]), episode=int(source["seed"]) - base_seed + 1,
                 )
                 key = tuple(row[column] for column in IDENTIFIERS)
@@ -45,7 +49,7 @@ def write_report(root, trials, complete):
     groups = defaultdict(list)
     for row in trials:
         label = row["checkpoint"] or "PD"
-        groups[row["official"], row["task"], row["current_speed_mps"], label].append(row)
+        groups[row["official"], row["task"], row["current_mode"], row["regime_mps"], label].append(row)
     lines = [
         "# Validation suite results",
         "",
@@ -59,7 +63,7 @@ def write_report(root, trials, complete):
     ]
     columns = ("steps", "final_dist_m", "mean_cte_m", "hold_rms_position_error_m",
                "hold_mean_heading_error_deg", "reward", "official_score")
-    for (official, task, speed, label), rows in sorted(groups.items()):
+    for (official, task, mode, speed, label), rows in sorted(groups.items()):
         values = []
         for column in columns:
             numeric = [float(row[column]) for row in rows if row.get(column, "") != ""]
@@ -68,7 +72,8 @@ def write_report(root, trials, complete):
         failures = Counter(row.get("termination_reason") or "unclassified"
                            for row in rows if row["success"] != "True")
         reasons = ", ".join(f"{reason}: {count}" for reason, count in sorted(failures.items()))
-        cells = ["Official" if official else "Project", task, f"{speed:g}", label,
+        current = f"0–{speed:g} sampled" if mode == "sampled" else f"{speed:g} fixed"
+        cells = ["Official" if official else "Project", task, current, label,
                  f"{successes}/{len(rows)}", *values, reasons or "—"]
         lines.append("| " + " | ".join(cells) + " |")
     temporary = root / ".suite_report.md.tmp"

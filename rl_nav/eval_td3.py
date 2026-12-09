@@ -3,6 +3,7 @@ import csv
 import json
 import math
 import secrets
+from time import perf_counter
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -35,6 +36,7 @@ def task_options(task, hold_seconds, transit_seconds=60.0):
 
 
 def run_episode(env, predict, seed, options):
+    started_at = perf_counter()
     obs, reset = env.reset(seed=seed, options=options)
     path = [np.zeros(2)]
     reward_sum = 0.0
@@ -128,6 +130,8 @@ def run_episode(env, predict, seed, options):
                        official_score=official_status["score"],
                        official_release_elapsed_s=reset["official_release_elapsed_s"])
     reset["path_time_s"] = np.r_[0.0, np.cumsum(durations)]
+    metrics["wall_seconds"] = perf_counter() - started_at
+    metrics["path_length_m"] = float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum())
     if telemetry:
         reset["telemetry"] = telemetry
     return metrics, np.asarray(path), reset
@@ -200,7 +204,8 @@ def main():
     parser.add_argument("--task", default="waypoint", choices=["waypoint", "wayfinding", "stationkeeping"])
     parser.add_argument("--episodes", type=int,
                         help="Trials per controller and current speed (project: 10, official: 1)")
-    parser.add_argument("--current-speed", type=float, choices=(0.0, 0.6, 1.2))
+    parser.add_argument("--current-speed", type=float,
+                        help="Project current upper bound in m/s (default 1.2)")
     parser.add_argument("--official", action="store_true",
                         help="Use the native VRX spawn and scorer, with a fresh launch for each trial")
     parser.add_argument("--official-full-window", action="store_true",
@@ -217,7 +222,7 @@ def main():
     parser.add_argument("--transit-seconds", type=float, default=60.0)
     parser.add_argument("--seed", type=int, help="First episode seed (random if omitted)")
     parser.add_argument("--no-residual", action="store_true", help="Match a model trained without PD")
-    parser.add_argument("--controller-profile", choices=("baseline", "reliability"), default="baseline")
+    parser.add_argument("--controller-profile", choices=("baseline", "reliability"), default="reliability")
     parser.add_argument("--resume-project-batch", action="store_true",
                         help="Reuse completed rows and PD trajectories after a simulator reset failure")
     args = parser.parse_args()
@@ -225,6 +230,10 @@ def main():
         args.episodes = 1 if args.official else 10
     if args.current_speed is None:
         args.current_speed = 0.0 if args.official else 1.2
+    if not 0.0 <= args.current_speed <= 1.2:
+        parser.error("--current-speed must be between 0.0 and 1.2 m/s")
+    if args.official and args.current_speed != 0.0:
+        parser.error("--official uses the stock VRX world at 0.0 m/s")
     if args.official and (args.task == "waypoint"
                           or args.controller == "paired" or args.sweep):
         parser.error("--official requires one controller and wayfinding or stationkeeping")
@@ -373,6 +382,8 @@ def main():
                         write_csv(output / f"{run_tag}{controller_tag}_seed_{seed}_telemetry.csv", telemetry)
                     metrics = result[0]
                     metrics["controller_profile"] = args.controller_profile
+                    metrics["checkpoint"] = (model_dirs[controller].name if controller == "td3"
+                                             else "" if controller == "pd" else controller)
                     if args.task == "wayfinding" or random_route:
                         metrics["route_gps"] = json.dumps(episode_config["gps_targets"])
                         if random_route:

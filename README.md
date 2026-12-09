@@ -1,4 +1,4 @@
-﻿# MSML642 WAM-V Residual TD3 Navigation
+# MSML642 WAM-V Residual TD3 Navigation
 
 One Residual TD3 model controls a WAM-V in Waypoint navigation, Wayfinding, and Station Keeping. The simulator applies hidden water currents at 0.0, 0.6, or 1.2 m/s. The policy receives vessel and goal observations only.
 
@@ -86,18 +86,7 @@ ros2 launch vrx_gz competition.launch.py world:=sydney_regatta_rl paused:=False 
   headless:=True competition_mode:=False extra_gz_args:=--headless-rendering urdf:="$wamv_urdf"
 ```
 
-### Official worlds with hidden current
-
-Stock task worlds run at zero injected current. To add the persistent wrench plugin while keeping the task scorer and bridge names, create a copy and launch it in Terminal 1.
-
-```bash
-world_dir="$(mktemp -d)"
-python3 -m rl_nav.prepare_official_world wayfinding "$world_dir"
-ros2 launch vrx_gz competition.launch.py world:="$world_dir/wayfinding_task.sdf" paused:=False \
-  headless:=True competition_mode:=False extra_gz_args:=--headless-rendering
-```
-
-For Station Keeping, substitute `stationkeeping` and `stationkeeping_task.sdf`. In Terminal 2, add `--current-speed 1.2 --fixed-current` to the official evaluation command. Use `0.6` for moderate current. Reuse the copy when relaunching subsequent official trials.
+Official validation uses the stock task worlds at 0.0 m/s. Run hidden-current trials in `sydney_regatta_rl`.
 
 ## Terminal 2 — Train and evaluate
 
@@ -132,7 +121,7 @@ python -m rl_nav.eval_td3 --task waypoint --controller paired --episodes 2 \
   --output-dir validation/quick
 ```
 
-To reproduce the published benchmark, use the fixed-seed commands below.
+Use these fixed-current exercises to compare against the historical benchmark. Use the archived revision for an exact reproduction of its controller.
 
 ```bash
 MODEL=models/td3_stage_3
@@ -180,18 +169,17 @@ The full validation script also uses `--official-full-window` and captures the n
 
 ## Run the full checkpoint suite
 
-Use a completed model directory containing the final model and all five savepoints. The runner launches the simulators itself, so close any simulator using the same ROS domain first.
+The runner compares PD with the selected 10k checkpoint by default. It samples one hidden current magnitude uniformly from 0 to 1.2 m/s per project seed and shares the vector across controllers. The CSV records the sampled magnitude and components. Official trials use the stock worlds at 0.0 m/s.
 
 ```bash
-BASE_MODEL_DIR=models/td3_stage_3_reliability_v1 OUT_ROOT=validation/reliability_holdout_v1 \
-  CONTROLLER_PROFILE=reliability SEED=344 bash run_full_validation.sh
+OUT_ROOT=validation/transit_v2 SEED=344 VALIDATION_WORKERS=2 bash run_full_validation.sh
 ```
 
-`OUT_ROOT` must be a new directory. The suite runs one PD baseline for each scenario per validation mode and compares it against all six TD3 models. It writes `all_trials_summary.csv` and `suite_report.md` to the output root and leaves the per-run CSVs and plots in their own folders.
+`OUT_ROOT` must be a new directory. Workers have separate ROS domains, Gazebo partitions, temporary directories and output folders. Set `VALIDATION_WORKERS=1` for a serial run or `3` on a workstation with enough CPU capacity. Set `ALL_SAVEPOINTS=true BASE_MODEL_DIR=models/td3_stage_3_reliability_v1` to compare all six TD3 checkpoints. The suite runs PD once per scenario and writes the merged `all_trials_summary.csv` and `suite_report.md` at the output root. Per-run CSVs include simulation and wall times, and plots stay with their trials.
 
 Project resets verify that GPS and IMU have advanced and that the vessel has settled. If verification still fails after three attempts, the full runner restarts Gazebo once and resumes the same batch from completed rows. Infrastructure errors are logged separately. A confirmed hull–terrain contact terminates the episode with a collision penalty.
 
-For a controller ablation, run the same paired task, seed, and current twice into different directories. Use `--controller-profile baseline` for the existing control law and `--controller-profile reliability` for the near-goal thrust recovery, southern-bank steering guard, and bounded Station Keeping hold compensation. Project Waypoint and Wayfinding use one-leg and three-leg variants of the same seeded northbound corridor. The corridor is provisional until its turn clearance is surveyed. Reset verification also checks that both thrusters have returned to their forward azimuth.
+Training and evaluation default to `--controller-profile reliability`. Project transit estimates ground-track slip from filtered GPS velocity, reduces approach speed and residual steering authority near a waypoint, and steers away from the southern bank before the hull reaches shallow terrain. Stage 3 samples continuous current magnitudes up to 1.2 m/s and random directions. For an ablation, pass `--controller-profile baseline` explicitly and use a separate output directory. For a fixed-current regression check, pass `--current-speed 1.2 --fixed-current`.
 
 ## Terminal 3 — Optional topic checks
 

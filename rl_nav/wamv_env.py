@@ -367,6 +367,37 @@ class WamvCurrentEnv(gym.Env):
             info["official_release_elapsed_s"] = status["elapsed"]
         return self._get_stacked_obs(), info
 
+    def _project_transit_command(self, residual: np.ndarray) -> tuple[float, float]:
+        dist, _, yaw_rate = self._last_nav
+        yaw = self._nav_yaw
+        bow = np.array([math.cos(yaw), math.sin(yaw)])
+        velocity = self._vel_ema
+        direction = (self._goal_xy - self._prev_xy) / max(dist, 1e-6)
+        speed = float(np.clip(0.9 + 0.20 * (dist - self.goal_radius), 0.65, 3.0))
+        desired_velocity = speed * direction
+
+        # Allow for momentum before reaching the bank; LiDAR can miss shallow terrain.
+        north = self.start_pose[1] + self._prev_xy[1]
+        predicted_north = north + 2.0 * min(float(velocity[1]), 0.0)
+        clearance = float(np.clip((171.0 - predicted_north) / 8.0, 0.0, 1.0))
+        if clearance:
+            desired_velocity[1] = max(desired_velocity[1], 1.5 * clearance)
+
+        # Aim into lateral slip while controlling speed independently along the bow.
+        course = desired_velocity / max(float(np.linalg.norm(desired_velocity)), 1e-6)
+        lateral_velocity = velocity - float(velocity @ course) * course
+        aim = desired_velocity - 1.10 * lateral_velocity
+        heading_error = wrap_angle(math.atan2(aim[1], aim[0]) - yaw)
+        alignment = max(0.0, math.cos(heading_error))
+        forward_speed = float(velocity @ bow)
+        authority = (1.0 - clearance) * float(np.clip((dist - 6.0) / 12.0, 0.0, 1.0))
+        approach_alignment = alignment * (authority + (1.0 - authority) * alignment)
+        surge = 0.34 * (float(desired_velocity @ bow) * approach_alignment - forward_speed)
+        surge += approach_alignment * (0.12 + 0.15 * authority * float(residual[0]))
+        turn = (1.20 + 0.25 * authority) * heading_error - 0.55 * yaw_rate
+        turn += 0.18 * authority * float(residual[1])
+        return float(np.clip(surge, -0.40, 0.85)), float(np.clip(turn, -0.75, 0.75))
+
     def step(self, action):
         self._step_count += 1
         action = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0)
@@ -379,7 +410,10 @@ class WamvCurrentEnv(gym.Env):
         self._prev_residual = smooth_res.copy()
 
         # Combine PD base with smoothed residual correction
-        if self.use_residual:
+        if self.use_residual and self.reliability_controller and self._station_yaw is None and not self._official_task:
+            surge, turn = self._project_transit_command(smooth_res)
+            cmd = np.array([surge, turn, 0.0], dtype=np.float32)
+        elif self.use_residual:
             pd = self._pd_action()
             if self._station_yaw is None:
                 # Reduce the entire surge command during turns, including the PD contribution.
@@ -415,10 +449,6 @@ class WamvCurrentEnv(gym.Env):
             if self._station_yaw is None:
                 turn_scale = 0.40
             turn = float(np.clip(pd[1] + turn_scale * smooth_res[1], -0.75, 0.75))
-            if self.reliability_controller and self._station_yaw is None and not self._official_task:
-                if self.start_pose[1] + self._prev_xy[1] < 169.0:
-                    surge *= float(np.clip(math.sin(self._nav_yaw) / 0.5, 0.0, 1.0))
-                    turn = float(np.clip(pd[1], -0.75, 0.75))
             cmd = np.array([surge, turn, sway], dtype=np.float32)
         else:
             cmd = smooth_res

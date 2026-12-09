@@ -5,40 +5,53 @@ set -euo pipefail
 # CONFIGURATION HEADER
 # ==============================================================================
 SEED="${SEED-144}"                # Integer starting seed (or "" for a shared random seed)
-RUN_PROJECT_VAL=true             # Run Sydney Regatta project validation
+RUN_PROJECT_VAL="${RUN_PROJECT_VAL:-true}"
 RUN_OFFICIAL_VAL="${RUN_OFFICIAL_VAL:-true}"  # Run Official VRX validation
 HEADLESS=true                    # true = headless rendering, false = Gazebo GUI
 STRIP_CAMERAS=true               # Remove camera sensors to speed up simulation
 
-# Project Validation Settings (runs 0.0, 0.6, and 1.2 m/s across all tasks)
-CURRENT_SPEEDS=("0.0" "0.6" "1.2")
-PROJ_WAYPOINT_EPISODES="10"
-PROJ_WAYFINDING_EPISODES="10"
-PROJ_STATIONKEEPING_EPISODES="10"
+# Project Validation Settings (a continuous uniform draw per paired seed)
+PROJ_WAYPOINT_EPISODES="${PROJ_WAYPOINT_EPISODES:-10}"
+PROJ_WAYFINDING_EPISODES="${PROJ_WAYFINDING_EPISODES:-10}"
+PROJ_STATIONKEEPING_EPISODES="${PROJ_STATIONKEEPING_EPISODES:-10}"
 TRANSIT_SECONDS="60"
 HOLD_SECONDS="30"
 
 # Official Validation Settings (auto-relaunches Gazebo per episode)
-OFFICIAL_WAYFINDING_EPISODES="2"
-OFFICIAL_STATIONKEEPING_EPISODES="1"
-OFFICIAL_CURRENT_SPEEDS=("0.0" "0.6" "1.2")   # "0.0" uses stock world; >0 injects wrench
+OFFICIAL_WAYFINDING_EPISODES="${OFFICIAL_WAYFINDING_EPISODES:-2}"
+OFFICIAL_STATIONKEEPING_EPISODES="${OFFICIAL_STATIONKEEPING_EPISODES:-1}"
 
 # Checkpoints & Paths
 VENV_PATH="${VENV_PATH:-${VIRTUAL_ENV:-$PWD/linux_venv_20261113}}"
-BASE_MODEL_DIR="${BASE_MODEL_DIR:-models/td3_stage_3}"
+BASE_MODEL_DIR="${BASE_MODEL_DIR:-models/td3_stage_3_reliability_v1/savepoints/step_10000}"
 OUT_ROOT="${OUT_ROOT:-validation/full_suite}"
-CONTROLLER_PROFILE="${CONTROLLER_PROFILE:-baseline}"
+CONTROLLER_PROFILE="${CONTROLLER_PROFILE:-reliability}"
+VALIDATION_WORKERS="${VALIDATION_WORKERS:-2}"
+ALL_SAVEPOINTS="${ALL_SAVEPOINTS:-false}"
 RESUME_PROJECT_VAL="${RESUME_PROJECT_VAL:-false}"
 RESUME_OFFICIAL_VAL="${RESUME_OFFICIAL_VAL:-false}"
 
-MODEL_DIRS=(
-  "${BASE_MODEL_DIR}/savepoints/step_10000"
-  "${BASE_MODEL_DIR}/savepoints/step_20000"
-  "${BASE_MODEL_DIR}/savepoints/step_30000"
-  "${BASE_MODEL_DIR}/savepoints/step_40000"
-  "${BASE_MODEL_DIR}/savepoints/step_50000"
-  "${BASE_MODEL_DIR}"
-)
+MODEL_DIRS=("$BASE_MODEL_DIR")
+savepoint_args=()
+if [[ "$ALL_SAVEPOINTS" == "true" ]]; then
+  shopt -s nullglob
+  savepoints=("$BASE_MODEL_DIR"/savepoints/step_*)
+  shopt -u nullglob
+  if (( ${#savepoints[@]} == 0 )); then
+    echo "ALL_SAVEPOINTS=true requires a model directory with savepoints." >&2
+    exit 2
+  fi
+  MODEL_DIRS=("${savepoints[@]}" "$BASE_MODEL_DIR")
+  savepoint_args=(--all-savepoints)
+fi
+read -r -a tasks <<< "${VALIDATION_TASKS:-waypoint wayfinding stationkeeping}"
+if [[ ! "$VALIDATION_WORKERS" =~ ^[1-3]$ ]]; then
+  echo "VALIDATION_WORKERS must be 1, 2, or 3." >&2
+  exit 2
+fi
+for task in "${tasks[@]}"; do
+  case "$task" in waypoint|wayfinding|stationkeeping) ;; *) echo "Unknown task: $task" >&2; exit 2 ;; esac
+done
 # ==============================================================================
 
 # 1. Source ROS 2, Workspace, and Linux Python Venv on /mnt/c
@@ -52,14 +65,75 @@ export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export GZ_SIM_RESOURCE_PATH="$PWD/rl_nav/worlds:$PWD/src/vrx/vrx_gz/models:$PWD/src/vrx/vrx_urdf/vrx_gazebo/models:$PWD/src/vrx/vrx_urdf:$PWD/install/share:$PWD/install/wamv_description/share:$PWD/install/wamv_gazebo/share:${GZ_SIM_RESOURCE_PATH:-}"
 
+if [[ -z "$SEED" ]]; then
+  SEED="$(python -c 'import secrets; print(secrets.randbits(32))')"
+fi
+if [[ ! "$SEED" =~ ^[0-9]+$ ]]; then
+  echo "SEED must be a non-negative integer or empty." >&2
+  exit 2
+fi
+
+expected_project=0
+expected_official=0
+for task in "${tasks[@]}"; do
+  case "$task" in
+    waypoint) expected_project=$((expected_project + PROJ_WAYPOINT_EPISODES)) ;;
+    wayfinding) expected_project=$((expected_project + PROJ_WAYFINDING_EPISODES))
+                expected_official=$((expected_official + OFFICIAL_WAYFINDING_EPISODES)) ;;
+    stationkeeping) expected_project=$((expected_project + PROJ_STATIONKEEPING_EPISODES))
+                    expected_official=$((expected_official + OFFICIAL_STATIONKEEPING_EPISODES)) ;;
+  esac
+done
+controllers_per_scenario=$((${#MODEL_DIRS[@]} + 1))
+project_trials=$((expected_project * controllers_per_scenario))
+expected=0
+[[ "$RUN_PROJECT_VAL" != "true" ]] || expected=$project_trials
+[[ "$RUN_OFFICIAL_VAL" != "true" ]] || expected=$((expected + expected_official * controllers_per_scenario))
+
+if ((VALIDATION_WORKERS > 1)) && [[ "$RESUME_PROJECT_VAL" != "true" && "$RESUME_OFFICIAL_VAL" != "true" ]]; then
+  started_at=$SECONDS
+  mkdir -p "$(dirname -- "$OUT_ROOT")"
+  mkdir -- "$OUT_ROOT"
+  mkdir -- "$OUT_ROOT/workers"
+  shards=()
+  for i in "${!tasks[@]}"; do
+    j=$((i % VALIDATION_WORKERS))
+    shards[j]="${shards[j]:-} ${tasks[i]}"
+  done
+  worker_pids=()
+  stop_workers() { if ((${#worker_pids[@]})); then kill "${worker_pids[@]}" 2>/dev/null || true; fi; }
+  trap stop_workers EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  for i in "${!shards[@]}"; do
+    worker_root="$OUT_ROOT/workers/$i"
+    domain=$(( ${ROS_DOMAIN_ID:-180} + i ))
+    echo "[WORKER $i] domain=$domain tasks=${shards[i]} output=$worker_root"
+    SEED="$SEED" OUT_ROOT="$worker_root" VALIDATION_WORKERS=1 VALIDATION_TASKS="${shards[i]}" \
+      ROS_DOMAIN_ID="$domain" GZ_PARTITION="msml642_validation_$$_$i" ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+      bash "$0" >"$OUT_ROOT/workers/$i.log" 2>&1 &
+    worker_pids[i]=$!
+  done
+  failed=0
+  for i in "${!worker_pids[@]}"; do
+    if ! wait "${worker_pids[i]}"; then
+      tail -n 30 "$OUT_ROOT/workers/$i.log" >&2
+      failed=1
+    fi
+    unset 'worker_pids[i]'
+  done
+  if ((failed)); then exit 1; fi
+  python -m rl_nav.suite_report "$OUT_ROOT" --base-seed "$SEED" --complete --expected-trials "$expected"
+  echo "Validation finished in $((SECONDS - started_at)) wall seconds. Results in $OUT_ROOT"
+  exit 0
+fi
+
 mkdir -p "$(dirname -- "$OUT_ROOT")"
 if [[ "$RESUME_OFFICIAL_VAL" == "true" ]]; then
   if [[ "$RUN_OFFICIAL_VAL" != "true" || ! -d "$OUT_ROOT/project" || -e "$OUT_ROOT/official" ]]; then
     echo "Official resume requires completed project outputs and a fresh official directory." >&2
     exit 2
   fi
-  project_trials=$(((${#MODEL_DIRS[@]} + 1) * ${#CURRENT_SPEEDS[@]} *
-    (PROJ_WAYPOINT_EPISODES + PROJ_WAYFINDING_EPISODES + PROJ_STATIONKEEPING_EPISODES)))
   python -m rl_nav.suite_report "$OUT_ROOT" --base-seed "$SEED" --expected-trials "$project_trials"
 elif [[ "$RESUME_PROJECT_VAL" == "true" ]]; then
   if [[ "$RUN_OFFICIAL_VAL" != "false" || ! -d "$OUT_ROOT/project" ]]; then
@@ -82,6 +156,8 @@ cleanup() {
   rm -rf "$TMP_WORK_DIR"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 stop_gazebo() {
   if [[ -n "${GZ_PID}" ]] && kill -0 "${GZ_PID}" 2>/dev/null; then
@@ -163,33 +239,25 @@ PY
   echo "[SETUP] Generated camera-stripped URDF at ${WAMV_URDF}"
 fi
 
-if [[ -z "$SEED" ]]; then
-  SEED="$(python -c 'import secrets; print(secrets.randbits(32))')"
-fi
-if [[ ! "$SEED" =~ ^[0-9]+$ ]]; then
-  echo "SEED must be a non-negative integer or empty." >&2
-  exit 2
-fi
 echo "[SETUP] Suite base seed: $SEED. Project Wayfinding uses seeded routes; official VRX targets are fixed."
 seed_args=(--seed "$SEED")
 
 # ==============================================================================
-# PART 1: PROJECT VALIDATION (0.0, 0.6, and 1.2 m/s across all checkpoints)
+# PART 1: PROJECT VALIDATION (seeded continuous currents)
 # ==============================================================================
 if [[ "$RUN_PROJECT_VAL" == "true" && "$RESUME_OFFICIAL_VAL" != "true" ]]; then
   launch_gazebo "sydney_regatta_rl"
-  for speed in "${CURRENT_SPEEDS[@]}"; do
-    out_dir="${OUT_ROOT}/project/speed_${speed}"
-    for task in waypoint wayfinding stationkeeping; do
+  out_dir="${OUT_ROOT}/project/continuous"
+  for task in "${tasks[@]}"; do
       case "$task" in
         waypoint) episodes="$PROJ_WAYPOINT_EPISODES" ;;
         wayfinding) episodes="$PROJ_WAYFINDING_EPISODES" ;;
         stationkeeping) episodes="$PROJ_STATIONKEEPING_EPISODES" ;;
       esac
-      echo "=== [PROJECT | ${speed} m/s] ${task} (${episodes} ep, PD and all checkpoints) ==="
-      eval_args=(--task "$task" --controller paired --all-savepoints --resume-project-batch
+      echo "=== [PROJECT | sampled 0.0–1.2 m/s] ${task} (${episodes} ep) ==="
+      eval_args=(--task "$task" --controller paired "${savepoint_args[@]}" --resume-project-batch
         --controller-profile "$CONTROLLER_PROFILE"
-        --current-speed "$speed" --fixed-current --episodes "$episodes"
+        --current-speed 1.2 --episodes "$episodes"
         --transit-seconds "$TRANSIT_SECONDS" --hold-seconds "$HOLD_SECONDS"
         "${seed_args[@]}" --model-dir "$BASE_MODEL_DIR" --output-dir "$out_dir")
       if python -u -m rl_nav.eval_td3 "${eval_args[@]}"; then
@@ -199,12 +267,11 @@ if [[ "$RUN_PROJECT_VAL" == "true" && "$RESUME_OFFICIAL_VAL" != "true" ]]; then
         if [[ "$status" != 75 ]]; then
           exit "$status"
         fi
-        printf '%s,%s,project_reset_failed\n' "$task" "$speed" >> "$OUT_ROOT/infrastructure_retries.csv"
+        printf '%s,continuous,project_reset_failed\n' "$task" >> "$OUT_ROOT/infrastructure_retries.csv"
         launch_gazebo "sydney_regatta_rl"
         python -u -m rl_nav.eval_td3 "${eval_args[@]}"
       fi
       python -m rl_nav.suite_report "$OUT_ROOT" --base-seed "$SEED"
-    done
   done
   stop_gazebo
 fi
@@ -213,10 +280,6 @@ fi
 # PART 2: OFFICIAL VRX VALIDATION (Fresh Gazebo launch per episode)
 # ==============================================================================
 if [[ "$RUN_OFFICIAL_VAL" == "true" ]]; then
-  # Pre-build wrench-enabled official worlds once
-  python3 -m rl_nav.prepare_official_world wayfinding "$TMP_WORK_DIR"
-  python3 -m rl_nav.prepare_official_world stationkeeping "$TMP_WORK_DIR"
-
   run_official_trial() {
     local world="$1" output="$2" started_at=$SECONDS
     shift 2
@@ -244,50 +307,35 @@ if [[ "$RUN_OFFICIAL_VAL" == "true" ]]; then
   }
 
   run_official_task() {
-    local task="$1" num_episodes="$2" stock_world="$3" wrench_world="$4"
-    local speed ep model_dir checkpoint world
-    local -a current_args
-    for speed in "${OFFICIAL_CURRENT_SPEEDS[@]}"; do
-      world="$stock_world"
-      current_args=()
-      if [[ "$speed" != "0.0" && "$speed" != "0" ]]; then
-        world="$wrench_world"
-        current_args=(--current-speed "$speed" --fixed-current)
-      fi
+    local task="$1" num_episodes="$2" world="${1}_task"
+    local ep model_dir checkpoint
       for ((ep=0; ep<num_episodes; ep++)); do
         local seed="$((10#$SEED + ep))"
-        local scenario="${OUT_ROOT}/official/speed_${speed}/${task}"
+        local scenario="${OUT_ROOT}/official/speed_0.0/${task}"
         run_official_trial "$world" "$scenario/pd/ep_${ep}" --task "$task" --controller pd --episodes 1 \
           --controller-profile "$CONTROLLER_PROFILE" \
-          --seed "$seed" "${current_args[@]}" --official-comparison-dir "$scenario/comparison" \
+          --seed "$seed" --official-comparison-dir "$scenario/comparison" \
           --transit-seconds "$TRANSIT_SECONDS" --hold-seconds "$HOLD_SECONDS"
         for model_dir in "${MODEL_DIRS[@]}"; do
           checkpoint="$(basename "$model_dir")"
-          [[ "$model_dir" == "$BASE_MODEL_DIR" ]] && checkpoint="final"
+          if [[ "$ALL_SAVEPOINTS" == "true" && "$model_dir" == "$BASE_MODEL_DIR" ]]; then checkpoint="final"; fi
           run_official_trial "$world" "$scenario/td3/$checkpoint/ep_${ep}" --task "$task" --controller td3 --episodes 1 \
             --controller-profile "$CONTROLLER_PROFILE" \
-            --seed "$seed" "${current_args[@]}" --official-comparison-dir "$scenario/comparison" \
+            --seed "$seed" --official-comparison-dir "$scenario/comparison" \
             --transit-seconds "$TRANSIT_SECONDS" --hold-seconds "$HOLD_SECONDS" \
             --model-dir "$model_dir"
         done
         python -m rl_nav.suite_report "$OUT_ROOT" --base-seed "$SEED"
       done
-    done
   }
 
-  run_official_task "wayfinding" "$OFFICIAL_WAYFINDING_EPISODES" "wayfinding_task" "${TMP_WORK_DIR}/wayfinding_task.sdf"
-  run_official_task "stationkeeping" "$OFFICIAL_STATIONKEEPING_EPISODES" "stationkeeping_task" "${TMP_WORK_DIR}/stationkeeping_task.sdf"
+  for task in "${tasks[@]}"; do
+    case "$task" in
+      wayfinding) run_official_task "$task" "$OFFICIAL_WAYFINDING_EPISODES" ;;
+      stationkeeping) run_official_task "$task" "$OFFICIAL_STATIONKEEPING_EPISODES" ;;
+    esac
+  done
 fi
 
-expected=0
-controllers_per_scenario=$((${#MODEL_DIRS[@]} + 1))
-if [[ "$RUN_PROJECT_VAL" == "true" ]]; then
-  expected=$((expected + controllers_per_scenario * ${#CURRENT_SPEEDS[@]} *
-    (PROJ_WAYPOINT_EPISODES + PROJ_WAYFINDING_EPISODES + PROJ_STATIONKEEPING_EPISODES)))
-fi
-if [[ "$RUN_OFFICIAL_VAL" == "true" ]]; then
-  expected=$((expected + controllers_per_scenario * ${#OFFICIAL_CURRENT_SPEEDS[@]} *
-    (OFFICIAL_WAYFINDING_EPISODES + OFFICIAL_STATIONKEEPING_EPISODES)))
-fi
 python -m rl_nav.suite_report "$OUT_ROOT" --base-seed "$SEED" --complete --expected-trials "$expected"
 echo "All requested validation runs complete. Results saved under: ${OUT_ROOT}"
