@@ -2,6 +2,7 @@ import argparse
 import os
 import shutil
 import tempfile
+from collections import defaultdict, deque
 import numpy as np
 import torch
 from stable_baselines3 import TD3
@@ -21,6 +22,32 @@ STAGE_CONFIGS = {
         "start_pose": (-492.0, 162.0, 0.1, 1.0),
     },
 }
+
+
+class TrainingProgressCallback(BaseCallback):
+    """Log observed outcomes by task while training is still running."""
+
+    def __init__(self):
+        super().__init__()
+        self.recent = defaultdict(lambda: deque(maxlen=10))
+
+    def _on_step(self) -> bool:
+        for info in self.locals["infos"]:
+            episode = info.get("episode")
+            if episode is None:
+                continue
+            task = info["task"]
+            window = self.recent[task]
+            window.append((bool(info["success"]), float(episode["r"]), info["termination_reason"]))
+            passed = sum(success for success, _, _ in window)
+            mean_return = sum(reward for _, reward, _ in window) / len(window)
+            terrain = sum(reason == "terrain_contact" for _, _, reason in window)
+            timeouts = sum(reason in ("step_limit", "station_entry_timeout") for _, _, reason in window)
+            print(f"[Progress] step={self.num_timesteps} task={task} "
+                  f"outcome={info['termination_reason']} len={episode['l']} return={episode['r']:.2f} "
+                  f"recent={passed}/{len(window)} mean_return={mean_return:.2f} "
+                  f"terrain={terrain} timeouts={timeouts}", flush=True)
+        return True
 
 
 def save_savepoint(
@@ -73,6 +100,9 @@ class PeriodicSavepointCallback(BaseCallback):
                 dest_dir=os.path.join(self.out_dir, "savepoints", step_tag),
                 label=step_tag,
             )
+            monitor_snapshot = os.path.join(self.out_dir, ".monitor.csv.tmp")
+            shutil.copy2(os.path.join(self.tmp_dir, "monitor.csv"), monitor_snapshot)
+            os.replace(monitor_snapshot, os.path.join(self.out_dir, "monitor.csv"))
         return True
 
 
@@ -141,17 +171,21 @@ def main():
         args.target_streak = 0 if args.stage == 3 else 10
 
     cfg = STAGE_CONFIGS[args.stage]
+    out_dir = args.out_dir or f"models/td3_stage_{args.stage}"
+    if any(os.path.exists(os.path.join(out_dir, name))
+           for name in ("td3_wamv.zip", "vec_normalize.pkl", "savepoints")):
+        parser.error(f"Output directory already contains checkpoints: {out_dir}. Use a new --out-dir.")
     os.makedirs("/tmp/msml642_td3", exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix=f"stage_{args.stage}_", dir="/tmp/msml642_td3")
-    out_dir = args.out_dir or f"models/td3_stage_{args.stage}"
     os.makedirs(tmp_dir, exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
+    print(f"[Training] Live monitor: {os.path.join(tmp_dir, 'monitor.csv')}", flush=True)
 
     def make_env():
         env = WamvCurrentEnv(**cfg, use_residual=not args.no_residual,
                             reliability_controller=args.controller_profile == "reliability")
         return Monitor(env, filename=os.path.join(tmp_dir, "monitor.csv"),
-                       info_keywords=("task", "success", "collision"))
+                       info_keywords=("task", "success", "collision", "termination_reason"))
 
     vec_env = DummyVecEnv([make_env])
 
@@ -196,7 +230,7 @@ def main():
                     last_linear.weight.mul_(0.01)
                     last_linear.bias.zero_()
 
-    callbacks = []
+    callbacks = [TrainingProgressCallback()]
     if args.save_freq > 0:
         callbacks.append(
             PeriodicSavepointCallback(

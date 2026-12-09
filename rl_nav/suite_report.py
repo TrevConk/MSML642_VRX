@@ -2,7 +2,7 @@
 
 import argparse
 import csv
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean
 
@@ -54,8 +54,8 @@ def write_report(root, trials, complete):
         "",
         "| Mode | Task | Current (m/s) | Controller/checkpoint | Success | Mean steps | "
         "Mean final distance (m) | Mean CTE (m) | Hold RMS (m) | Hold yaw (°) | "
-        "Mean return | Latest VRX score |",
-        "|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "Mean return | Latest VRX score | Failure reasons |",
+        "|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     columns = ("steps", "final_dist_m", "mean_cte_m", "hold_rms_position_error_m",
                "hold_mean_heading_error_deg", "reward", "official_score")
@@ -65,8 +65,11 @@ def write_report(root, trials, complete):
             numeric = [float(row[column]) for row in rows if row.get(column, "") != ""]
             values.append(f"{mean(numeric):.2f}" if numeric else "—")
         successes = sum(row["success"] == "True" for row in rows)
+        failures = Counter(row.get("termination_reason") or "unclassified"
+                           for row in rows if row["success"] != "True")
+        reasons = ", ".join(f"{reason}: {count}" for reason, count in sorted(failures.items()))
         cells = ["Official" if official else "Project", task, f"{speed:g}", label,
-                 f"{successes}/{len(rows)}", *values]
+                 f"{successes}/{len(rows)}", *values, reasons or "—"]
         lines.append("| " + " | ".join(cells) + " |")
     temporary = root / ".suite_report.md.tmp"
     temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")

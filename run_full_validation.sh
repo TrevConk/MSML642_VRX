@@ -24,7 +24,7 @@ OFFICIAL_STATIONKEEPING_EPISODES="1"
 OFFICIAL_CURRENT_SPEEDS=("0.0" "0.6" "1.2")   # "0.0" uses stock world; >0 injects wrench
 
 # Checkpoints & Paths
-VENV_PATH="${VENV_PATH:-$PWD/../virtual-enviornments/linux_venv_20261113}"
+VENV_PATH="${VENV_PATH:-${VIRTUAL_ENV:-$PWD/linux_venv_20261113}}"
 BASE_MODEL_DIR="${BASE_MODEL_DIR:-models/td3_stage_3}"
 OUT_ROOT="${OUT_ROOT:-validation/full_suite}"
 CONTROLLER_PROFILE="${CONTROLLER_PROFILE:-baseline}"

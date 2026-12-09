@@ -6,6 +6,7 @@
 /log/
 /src/vrx/
 /validation/
+/.archive/
 __pycache__/
 *.py[cod]
 

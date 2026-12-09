@@ -113,12 +113,12 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 With Sydney Regatta running, train to a new directory to preserve the supplied checkpoints.
 
 ```bash
-python -m rl_nav.train_td3 --stage 3 --timesteps 50000 --save-freq 10000 \
-  --target-streak 0 --seed 42 --out-dir models/td3_stage_3_reproduction
-python -m rl_nav.learning_curves models/td3_stage_3_reproduction
+python -u -m rl_nav.train_td3 --stage 3 --timesteps 50000 --save-freq 10000 \
+  --target-streak 0 --seed 42 --controller-profile reliability --out-dir models/td3_stage_3_reliability_v1
+python -m rl_nav.learning_curves models/td3_stage_3_reliability_v1
 ```
 
-The trainer writes checkpoints to a unique directory under `/tmp/msml642_td3` and copies the model and normalizer into the output directory.
+The trainer writes checkpoints to a unique directory under `/tmp/msml642_td3` and copies the model and normalizer into the output directory. Run training once per fresh output directory. The startup log gives the path to the live `monitor.csv`. Each completed episode also logs the latest per-task success, return, terrain contact, and timeout counts. The model directory gets a monitor snapshot at each savepoint.
 
 ### Run project validation
 
@@ -150,7 +150,7 @@ python -m rl_nav.eval_td3 --task stationkeeping --controller paired --all-savepo
   --transit-seconds 60 --hold-seconds 30 --model-dir "$MODEL" --output-dir "$OUT"
 ```
 
-Each command writes episode and summary CSVs and one PNG per controller and episode under the output directory's `png/` folder. Paired evaluation also writes a `pd_vs_...` overlay for each TD3 model and seed. Filenames include the task, controller or checkpoint, current setting, and seed. Waypoint and Wayfinding plots show the targets, vessel path, and any current arrow. Both Wayfinding modes reduce thrust near each target so the vessel can turn into the 3 m arrival radius. Wayfinding also writes telemetry per controller and seed. Station Keeping plots show the 3 m target boundary, first entry, and scored hold. To regenerate the checkpoint report, run those three evaluations with `OUT="$MODEL/eval"`, then run `python -m rl_nav.checkpoint_report "$MODEL"`.
+Each command writes episode and summary CSVs and one PNG per controller and episode under the output directory's `png/` folder. Paired evaluation also writes a `pd_vs_...` overlay for each TD3 model and seed. Filenames include the task, controller or checkpoint, current setting, and seed. Waypoint and Wayfinding plots show the targets, vessel path, and any current arrow. Station Keeping plots show the 3 m target boundary, first entry, and scored hold. The full runner refreshes the master CSV and the report after each task and current. Inspect the failure reasons and per-step telemetry before treating a batch as verified.
 
 ### Run official VRX validation
 
@@ -183,8 +183,8 @@ The full validation script also uses `--official-full-window` and captures the n
 Use a completed model directory containing the final model and all five savepoints. The runner launches the simulators itself, so close any simulator using the same ROS domain first.
 
 ```bash
-BASE_MODEL_DIR=models/td3_stage_3_rand_wf OUT_ROOT=validation/rand_wf_suite \
-  SEED=144 bash run_full_validation.sh
+BASE_MODEL_DIR=models/td3_stage_3_reliability_v1 OUT_ROOT=validation/reliability_holdout_v1 \
+  CONTROLLER_PROFILE=reliability SEED=344 bash run_full_validation.sh
 ```
 
 `OUT_ROOT` must be a new directory. The suite runs one PD baseline for each scenario per validation mode and compares it against all six TD3 models. It writes `all_trials_summary.csv` and `suite_report.md` to the output root and leaves the per-run CSVs and plots in their own folders.
@@ -222,6 +222,6 @@ ros2 topic pub --once /wamv/thrusters/left/thrust std_msgs/msg/Float64 '{data: 0
 ## Repository contents and benchmark settings
 
 - `rl_nav/` contains the Gymnasium environment, training and evaluation modules, report tools, and current-enabled Sydney Regatta world. The upstream checkout and build outputs are local dependencies.
-- `models/td3_stage_3/` contains the unified final model, 10k–50k savepoints, benchmark CSVs and plots, and learning artifacts. Keep `td3_wamv.zip` and `vec_normalize.pkl` together for each checkpoint.
+- Keep `td3_wamv.zip` and `vec_normalize.pkl` together for each checkpoint. Earlier local runs and retired wrappers are archived under `.archive/pre_final/`. Its `manifest.csv` records the original locations.
 - Stage 3 uses a 20% Waypoint, 35% Wayfinding, and 45% Station Keeping mix with hidden currents sampled up to 1.2 m/s. The CPU TD3 network uses two 128-unit layers, a 50,000-transition replay buffer, learning rate `1e-4`, batch size 128, and `VecNormalize`. The controller runs at 5 Hz with four stacked 15-feature observations. The persistent wrench magnitude is `350s + 450s²` N for current speed `s` in m/s.
 - The published sweep used seeds 42–51 at 0.0, 0.6, and 1.2 m/s for Waypoint and seeds 42–46 at 1.2 m/s for Wayfinding and Station Keeping. Project Station Keeping allows 60 s to arrive and requires a full 30 s hold with RMS position error at most 3.0 m and mean absolute yaw error at most 30°. Official VRX scores come from the native task topics.
