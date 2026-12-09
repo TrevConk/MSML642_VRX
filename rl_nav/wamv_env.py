@@ -1,4 +1,5 @@
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -47,7 +48,7 @@ class WamvCurrentEnv(gym.Env):
         self,
         control_hz: float = 5.0,
         max_steps: int = 350,
-        history_len: int = 4,
+        history_len: int = 8,
         max_thrust: float = 4000.0,
         goal_radius: float = 3.0,
         collision_dist: float = 2.0,
@@ -72,6 +73,8 @@ class WamvCurrentEnv(gym.Env):
         self.residual_scale = residual_scale
         self.start_pose = start_pose
         self.multitask_training = multitask_training
+        self.curriculum_enabled = False
+        self.curriculum_task = None
 
         # ROS 2 setup in a background thread
         self._owns_ros_context = not rclpy.ok()
@@ -86,11 +89,24 @@ class WamvCurrentEnv(gym.Env):
 
         self.gz = GazeboVRXUtils(world_name=world_name)
 
+        # Optional GUI-only navigation visualization
+        self.show_goals = os.getenv("VRX_SHOW_GOALS", "0") == "1"
+
+        # Experimental residual controller
+        self.learn_approach = os.getenv("VRX_LEARN_APPROACH", "0") == "1"
+        self.use_lidar = os.getenv("VRX_USE_LIDAR", "1") == "1"
+
+        # Reward shaping parameters
+        self.cross_track_weight = 0.10
+        self.intermediate_waypoint_bonus = 20.0
+        self.final_arrival_bonus = 20.0
+        self.arrival_speed_scale = 1.5
+
         # Action: [surge, turn, sway]. Transit uses the first two components.
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(3,), dtype=np.float32)
 
-        # Six navigation values, six pose/task values, and three prior commands.
-        self.frame_dim = 15
+        # Each frame has 19 state features and 3 previous commands.
+        self.frame_dim = 22
         self.observation_space = spaces.Box(
             low=-np.inf,
             high=np.inf,
@@ -127,6 +143,48 @@ class WamvCurrentEnv(gym.Env):
         x_east = dlon * r_earth * math.cos(math.radians(self._origin_lat))
         y_north = dlat * r_earth
         return np.array([x_east, y_north], dtype=np.float32)
+
+    def _local_to_world_xy(self, xy):
+        """Convert episode-local ENU coordinates to Gazebo world coordinates."""
+        r_earth = 6378137.0
+
+        # Geographic origin from sydney_regatta_rl.sdf
+        world_lat = -33.724223
+        world_lon = 150.679736
+
+        # Convert episode GPS origin to approximate world coordinates
+        origin_x = (
+            math.radians(self._origin_lon - world_lon)
+            * r_earth
+            * math.cos(math.radians(world_lat))
+        )
+
+        origin_y = (
+            math.radians(self._origin_lat - world_lat)
+            * r_earth
+        )
+
+        return (
+            origin_x + float(xy[0]),
+            origin_y + float(xy[1]),
+        )
+
+    def _update_goal_marker(self):
+        """Update the GUI marker to the active navigation target."""
+        if not self.show_goals:
+            return
+
+        x, y = self._local_to_world_xy(self._goal_xy)
+
+        if self.gz.show_goal_marker(x, y, self.goal_radius):
+            print(
+                f"[Visualization] Goal {self._goal_index + 1}/"
+                f"{len(self._goals)} at world ({x:.2f}, {y:.2f})",
+                flush=True,
+            )
+        else:
+            print("[Visualization] Could not update goal marker")
+
 
     def _pd_action(self) -> np.ndarray:
         """Baseline proportional-derivative heading controller (unaware of currents)."""
@@ -166,7 +224,46 @@ class WamvCurrentEnv(gym.Env):
         heading_err = wrap_angle(goal_bearing - yaw)
 
         self._last_nav = (dist, heading_err, float(state["yaw_rate"]))
+        # Additional navigation features
+        final_goal = self._goal_index + 1 == len(self._goals)
 
+        signed_cte = 0.0
+        leg_heading_sin = 0.0
+        leg_heading_cos = 0.0
+        next_bearing_sin = 0.0
+        next_bearing_cos = 0.0
+
+        if not station:
+            leg = self._goal_xy - self._leg_start
+            offset = xy - self._leg_start
+            leg_length = max(float(np.linalg.norm(leg)), 1e-6)
+
+            signed_cte = float(
+                leg[0] * offset[1] - leg[1] * offset[0]
+            ) / leg_length
+
+            leg_heading = math.atan2(leg[1], leg[0])
+            leg_error = wrap_angle(leg_heading - yaw)
+
+            leg_heading_sin = math.sin(leg_error)
+            leg_heading_cos = math.cos(leg_error)
+
+            if not final_goal:
+                next_goal = self._goals[self._goal_index + 1]
+                next_dx = float(next_goal[0] - xy[0])
+                next_dy = float(next_goal[1] - xy[1])
+
+                next_error = wrap_angle(
+                    math.atan2(next_dy, next_dx) - yaw
+                )
+
+                next_bearing_sin = math.sin(next_error)
+                next_bearing_cos = math.cos(next_error)
+
+        holding = station and (
+            self._station_arrival_s is not None
+            or self._station_transit_seconds == 0
+        )
         frame = np.concatenate([
             np.array([
                 min(dist / 50.0, 2.0),
@@ -181,6 +278,15 @@ class WamvCurrentEnv(gym.Env):
                 float(len(self._goals) > 1),
                 math.sin(target_yaw_error),
                 math.cos(target_yaw_error) if station else 0.0,
+
+                # Additional navigation information
+                float(final_goal and not station),
+                np.clip(signed_cte / 10.0, -2.0, 2.0),
+                leg_heading_sin,
+                leg_heading_cos,
+                next_bearing_sin,
+                next_bearing_cos,
+                float(holding),
             ], dtype=np.float32),
             self._prev_action,
         ])
@@ -193,8 +299,27 @@ class WamvCurrentEnv(gym.Env):
         self._history.clear()
         self._history.extend(frame.copy() for _ in range(self.history_len))
 
+    def set_curriculum_stage(self, task, max_current_speed):
+        self.curriculum_enabled = True
+        self.curriculum_task = task
+        self.max_current_speed = float(max_current_speed)
+
     def _training_scenario(self) -> dict:
-        task = self.np_random.choice(("waypoint", "wayfinding", "stationkeeping"), p=(0.20, 0.35, 0.45))
+        if self.curriculum_enabled and self.curriculum_task is not None:
+            task = self.curriculum_task
+        else:
+            task = self.np_random.choice(
+                ("waypoint", "wayfinding", "stationkeeping"),
+                p=(0.20, 0.35, 0.45)
+            )
+
+        if self.curriculum_enabled:
+            print(
+                f"[Training Scenario] Task: {task} | "
+                f"Max current: {self.max_current_speed:.2f} m/s",
+                flush=True,
+            )
+
         angle = float(self.np_random.uniform(-math.pi, math.pi))
         if task == "stationkeeping":
             distance = float(self.np_random.uniform(0.5, 8.0))
@@ -202,6 +327,7 @@ class WamvCurrentEnv(gym.Env):
                 "local_targets": [(distance * math.cos(angle), distance * math.sin(angle))],
                 "station_yaw": float(self.np_random.uniform(-math.pi, math.pi)),
                 "station_seconds": 30.0,
+                "station_transit_seconds": 60.0,
             }
         count = int(self.np_random.integers(2, 4)) if task == "wayfinding" else 1
         goals = []
@@ -230,7 +356,6 @@ class WamvCurrentEnv(gym.Env):
 
         # Official scoring owns the vessel's initial pose and release clock.
         official_task = options.get("official_task")
-        self._official_wayfinding = official_task == "wayfinding"
         if official_task:
             self._wait_for_sensors(timeout=180.0)
             if self.max_current_speed > 0.0 and not self.gz.has_current_wrench():
@@ -270,6 +395,8 @@ class WamvCurrentEnv(gym.Env):
         self._leg_start = xy.copy()
         self._goal_xy = self._goals[0]
 
+        self._update_goal_marker()
+
         # 3. Sample and inject hidden water current (NOT included in observation)
         if self.max_current_speed > 0.0:
             sampled_speed = float(self.np_random.uniform(0.0, self.max_current_speed))
@@ -283,24 +410,33 @@ class WamvCurrentEnv(gym.Env):
         else:
             self._current_xy = (0.0, 0.0)
 
+        # Show the current in Gazebo if enabled.
+        if os.getenv("VRX_SHOW_CURRENT", "0") == "1":
+            self.gz.show_current_marker(
+                -540.0,
+                175.0,
+                self._current_xy,
+            )
+
+        if self._station_yaw is not None and np.linalg.norm(self._goal_xy - xy) < self.goal_radius:
+            self._station_arrival_s = 0.0
         frame, init_dist, _ = self._build_frame(state, xy, np.zeros(2, dtype=np.float32))
         self._prev_dist = init_dist
         self._fill_history(frame)
-        if self._station_yaw is not None and init_dist < self.goal_radius:
-            self._station_arrival_s = 0.0
 
         info = {
             "goal_xy": self._goal_xy.tolist(),
             "goals_xy": [goal.tolist() for goal in self._goals],
             "origin_gps": (self._origin_lat, self._origin_lon),
             "hidden_current_xy": self._current_xy,
+            "current_speed": math.hypot(*self._current_xy),
             "initial_dist_m": init_dist,
         }
         return self._get_stacked_obs(), info
 
     def step(self, action):
         self._step_count += 1
-        action = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0)
+        action = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0).copy()
         if self._station_yaw is None:
             action[2] = 0.0
 
@@ -309,26 +445,82 @@ class WamvCurrentEnv(gym.Env):
         res_delta = smooth_res - self._prev_residual
         self._prev_residual = smooth_res.copy()
 
-        # Combine PD base with smoothed residual correction
+        # Combine PD with the learned correction.
         if self.use_residual:
             pd = self._pd_action()
+
             if self._station_yaw is None:
-                # Reduce the entire surge command during turns, including the PD contribution.
-                alignment = float(np.clip(math.cos(self._last_nav[1]) / 0.5, 0.0, 1.0))
-                surge = alignment * float(np.clip(pd[0] + 0.35 * smooth_res[0], 0.40, 1.0))
-                if self._official_wayfinding:
-                    # Brake on approach so the hull can turn inside the arrival radius.
-                    approach = float(np.clip((self._last_nav[0] - self.goal_radius) / 12.0, 0.0, 1.0))
-                    surge = min(surge, alignment * (0.10 + 0.90 * approach ** 2))
+                alignment = float(np.clip(
+                    math.cos(self._last_nav[1]) / 0.5,
+                    0.0, 1.0
+                ))
+
+                if self.learn_approach:
+                    dist = self._last_nav[0]
+
+                    surge_scale = float(np.interp(
+                        dist,
+                        [self.goal_radius, 20.0],
+                        [0.85, 0.35]
+                    ))
+
+                    surge = alignment * float(np.clip(
+                        pd[0] + surge_scale * smooth_res[0],
+                        -0.25, 1.0
+                    ))
+
+                else:
+                    # Original controller
+                    surge = alignment * float(np.clip(
+                        pd[0] + 0.35 * smooth_res[0],
+                        0.40, 1.0
+                    ))
+
+                    # Optional manually engineered slowdown
+                    if os.getenv("VRX_SLOW_APPROACH", "0") == "1":
+                        dist = self._last_nav[0]
+                        final_goal = self._goal_index + 1 == len(self._goals)
+
+                        slowdown_radius = 20.0 if final_goal else 18.0
+                        min_scale = 0.0 if final_goal else 0.20
+
+                        approach_scale = float(np.clip(
+                            (dist - self.goal_radius)
+                            / (slowdown_radius - self.goal_radius),
+                            0.0, 1.0
+                        ))
+
+                        surge *= min_scale + (
+                            1.0 - min_scale
+                        ) * approach_scale
+
                 sway = 0.0
+
             else:
-                surge = float(np.clip(pd[0] + 0.18 * smooth_res[0], -0.60, 0.60))
-                sway = float(np.clip(pd[2] + 0.18 * smooth_res[2], -0.55, 0.55))
+                surge = float(np.clip(
+                    pd[0] + 0.18 * smooth_res[0],
+                    -0.60, 0.60
+                ))
+                sway = float(np.clip(
+                    pd[2] + 0.18 * smooth_res[2],
+                    -0.55, 0.55
+                ))
+
             turn_scale = 0.40 if self._station_yaw is None else 0.12
-            turn = float(np.clip(pd[1] + turn_scale * smooth_res[1], -0.75, 0.75))
-            cmd = np.array([surge, turn, sway], dtype=np.float32)
+
+            turn = float(np.clip(
+                pd[1] + turn_scale * smooth_res[1],
+                -0.75, 0.75
+            ))
+
+            cmd = np.array(
+                [surge, turn, sway],
+                dtype=np.float32
+            )
+
         else:
             cmd = smooth_res
+
 
         surge, turn, sway = map(float, cmd)
         if self._station_yaw is None:
@@ -342,22 +534,39 @@ class WamvCurrentEnv(gym.Env):
                 surge, turn, sway, self.max_thrust, self._thruster_angles
             ))
         elapsed = self.node.wait_sim_time(self.dt, timeout=30.0)
+        if elapsed <= 0.0:
+            raise RuntimeError("Simulation time did not advance")
         self._elapsed += elapsed
 
         state = self.node.get_state()
         xy = self._gps_to_local_xy(state["lat"], state["lon"])
 
-        # Low-pass filter finite-difference GPS velocity to damp 5 Hz sensor noise
-        raw_vel = (xy - self._prev_xy) / elapsed
+        # Calculate distance traveled during this step
+        displacement = xy - self._prev_xy
+        step_distance = float(np.linalg.norm(displacement))
+
+        # Low-pass filter finite-difference GPS velocity
+        raw_vel = displacement / elapsed
         self._vel_ema = 0.35 * raw_vel + 0.65 * self._vel_ema
         self._prev_xy = xy.copy()
 
         # Store the body command after task limits and smoothing.
         self._prev_action = cmd.copy()
-        frame, dist, heading_error = self._build_frame(state, xy, self._vel_ema)
+        frame, dist, _ = self._build_frame(state, xy, self._vel_ema)
+
+        # Temporary waypoint navigation diagnostics
+        if os.getenv("VRX_DEBUG_NAV", "0") == "1" and self._step_count % 5 == 0:
+            print(
+                f"WP {self._goal_index + 1}/{len(self._goals)} | "
+                f"Distance: {dist:.2f} m | "
+                f"Speed: {np.linalg.norm(self._vel_ema):.2f} m/s | "
+                f"Heading error: {math.degrees(self._last_nav[1]):.1f} deg",
+                flush=True,
+            )
+
         self._history.append(frame)
 
-        # --- Dense + Terminal Reward Shaping ---
+        # Calculate the reward.
         progress = self._prev_dist - dist
         self._prev_dist = dist
 
@@ -366,12 +575,37 @@ class WamvCurrentEnv(gym.Env):
         goal_norm = max(float(np.linalg.norm(leg)), 1e-6)
         cte = abs(float(leg[0] * offset[1] - leg[1] * offset[0])) / goal_norm
 
+
         yaw_error = None
+
         if self._station_yaw is None:
+            # Reward progress toward the active waypoint
             reward = 5.0 * progress
+
+            if self.learn_approach:
+                # Penalize deviation from the intended navigation path
+                reward -= self.cross_track_weight * min(cte, 10.0)
+
         else:
-            yaw_error = wrap_angle(self._station_yaw - state["yaw_rad"])
-            reward = 1.5 * math.exp(-dist / 2.0) + math.cos(yaw_error)
+            yaw_error = wrap_angle(
+                self._station_yaw - state["yaw_rad"]
+            )
+
+            holding = (
+                self._station_arrival_s is not None
+                or self._station_transit_seconds == 0
+            )
+
+            if holding:
+                # Reward position and heading accuracy
+                reward = (
+                    1.5 * math.exp(-dist / 2.0)
+                    + math.cos(yaw_error)
+                )
+            else:
+                # Reward progress toward the station
+                reward = 5.0 * progress
+
         reward -= 0.1  # Time penalty: rewards faster arrival
         reward -= 0.02 * float(np.sum(smooth_res ** 2))  # Light penalty on unneeded residual
         reward -= 0.05 * float(np.sum(res_delta ** 2))  # Smoothness penalty against oscillation
@@ -381,50 +615,72 @@ class WamvCurrentEnv(gym.Env):
         success = False
         collision = False
         hold_step = 0.0
-        goal_index = self._goal_index
-        goal_xy = self._goal_xy
-        arrived = False
 
-        if self._station_yaw is not None:
-            # Transit and hold have separate clocks. A departure after arrival remains
-            # part of the hold and contributes to both position and heading error.
-            if self._station_arrival_s is not None or self._station_transit_seconds == 0:
+
+        # Check collisions before checking task completion.
+        if self.use_lidar and state["min_lidar_dist"] < self.collision_dist:
+            reward -= 100.0
+            terminated = True
+            collision = True
+
+        elif self._station_yaw is not None:
+            # Count hold time only after reaching the station.
+            if holding:
                 hold_step = min(elapsed, self._station_seconds - self._hold_elapsed)
                 self._hold_elapsed += hold_step
                 self._hold_squared_error += hold_step * dist ** 2
                 self._hold_heading_error += hold_step * abs(yaw_error)
+
             if self._station_arrival_s is None and dist < self.goal_radius:
                 self._station_arrival_s = self._elapsed
-            if state["min_lidar_dist"] < self.collision_dist:
-                reward -= 100.0
-                terminated = collision = True
-            elif self._hold_elapsed >= self._station_seconds:
+                # Update the holding flag in the latest observation.
+                frame, _, _ = self._build_frame(state, xy, self._vel_ema)
+                self._history[-1] = frame
+
+            if self._hold_elapsed >= self._station_seconds:
                 terminated = True
                 success = (
                     self._hold_squared_error <= self.goal_radius ** 2 * self._hold_elapsed
                     and self._hold_heading_error <= math.radians(30) * self._hold_elapsed
                 )
-            elif (self._station_transit_seconds > 0 and self._station_arrival_s is None
-                  and self._elapsed >= self._station_transit_seconds):
+                reward += 100.0 if success else -100.0
+
+            elif (
+                self._station_transit_seconds > 0
+                and self._station_arrival_s is None
+                and self._elapsed >= self._station_transit_seconds
+            ):
                 truncated = True
-        elif dist < self.goal_radius and self._goal_index + 1 == len(self._goals):
-            arrived = True
-            reward += 100.0
-            terminated = True
-            success = True
-        elif state["min_lidar_dist"] < self.collision_dist:
-            reward -= 100.0
-            terminated = True
-            collision = True
-        elif self._step_count >= self.max_steps:
-            truncated = True
+                reward -= 100.0
+
         elif dist < self.goal_radius:
-            arrived = True
-            self._leg_start = self._goal_xy
-            self._goal_index += 1
-            self._goal_xy = self._goals[self._goal_index]
-            next_frame, self._prev_dist, _ = self._build_frame(state, xy, self._vel_ema)
-            self._fill_history(next_frame)
+            if self._goal_index + 1 == len(self._goals):
+                # Final waypoint reached.
+                reward += 100.0
+                if self.learn_approach:
+                    arrival_speed = float(np.linalg.norm(self._vel_ema))
+                    reward += self.final_arrival_bonus * math.exp(
+                        -(arrival_speed / self.arrival_speed_scale) ** 2
+                    )
+                terminated = True
+                success = True
+
+            elif self._step_count < self.max_steps:
+                # Move to the next waypoint without clearing the motion history.
+                if self.learn_approach:
+                    reward += self.intermediate_waypoint_bonus
+                self._leg_start = self._goal_xy
+                self._goal_index += 1
+                self._goal_xy = self._goals[self._goal_index]
+                self._update_goal_marker()
+                next_frame, self._prev_dist, _ = self._build_frame(
+                    state, xy, self._vel_ema
+                )
+                self._history[-1] = next_frame
+
+        # Apply the episode step limit to every task.
+        if not terminated and self._step_count >= self.max_steps:
+            truncated = True
 
         info = {
             "dist_to_goal": dist,
@@ -433,21 +689,18 @@ class WamvCurrentEnv(gym.Env):
             "is_success": success,
             "collision": collision,
             "hidden_current_xy": self._current_xy,
+            "current_speed": math.hypot(*self._current_xy),
             "xy": xy.copy(),
             "elapsed_sim_s": self._elapsed,
             "step_sim_s": elapsed,
             "yaw_error": yaw_error,
             "hold_step_s": hold_step,
+            "speed_mps": float(np.linalg.norm(self._vel_ema)),
+            "step_distance_m": step_distance,
             "arrival_sim_s": self._station_arrival_s,
             "task": "stationkeeping" if yaw_error is not None else
                     ("wayfinding" if len(self._goals) > 1 else "waypoint"),
         }
-        if self._official_wayfinding:
-            info.update(
-                goal_index=goal_index, goal_xy=goal_xy, arrived=arrived,
-                left_thrust=left_thrust, right_thrust=right_thrust,
-                heading_error_rad=heading_error,
-            )
         return self._get_stacked_obs(), float(reward), terminated, truncated, info
 
     def close(self):

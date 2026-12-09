@@ -12,11 +12,22 @@ xacro "$(ros2 pkg prefix wamv_gazebo)/share/wamv_gazebo/urdf/wamv_gazebo.urdf.xa
     namespace:=wamv locked:=true vrx_sensors_enabled:=true thruster_config:=H |
     python3 -c '
 import sys
+import os
 import xml.etree.ElementTree as ET
 robot = ET.parse(sys.stdin)
 for gazebo in robot.findall(".//gazebo"):
-    for sensor in gazebo.findall("./sensor[@type=\"camera\"]"):
-        gazebo.remove(sensor)
+    for sensor in list(gazebo.findall("./sensor")):
+        sensor_type = sensor.get("type", "")
+
+        # Always remove unused cameras
+        if sensor_type == "camera":
+            gazebo.remove(sensor)
+
+        # Optionally remove LiDAR for faster open-water training
+        elif sensor_type in ("gpu_lidar", "lidar", "gpu_ray", "ray"):
+            if os.getenv("VRX_USE_LIDAR", "1") == "0":
+                gazebo.remove(sensor)
+
 robot.write(sys.argv[1], encoding="utf-8")
 ' "$run_dir/wamv.urdf"
 ros2 launch vrx_gz competition.launch.py "world:=${VRX_WORLD:-sydney_regatta_rl}" paused:=False \

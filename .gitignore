@@ -28,3 +28,26 @@ __pycache__/
 /models/td3_stage_3/eval/*
 !/models/td3_stage_3/eval/*.csv
 !/models/td3_stage_3/eval/*.png
+
+# Final V4 curriculum release
+!/models/td3_curriculum_v4/
+/models/td3_curriculum_v4/*
+!/models/td3_curriculum_v4/monitor.csv
+!/models/td3_curriculum_v4/savepoints/
+/models/td3_curriculum_v4/savepoints/*
+!/models/td3_curriculum_v4/savepoints/step_50000/
+/models/td3_curriculum_v4/savepoints/step_50000/*
+!/models/td3_curriculum_v4/savepoints/step_50000/td3_wamv.zip
+!/models/td3_curriculum_v4/savepoints/step_50000/vec_normalize.pkl
+
+# Final evaluation results and report figures
+!/validation/
+/validation/*
+!/validation/v4_final/
+!/validation/report_figures/
+
+# Temporary files and backups
+*.bak
+*_backup.py
+/rl_nav/temp.py
+replay_buffer.pkl

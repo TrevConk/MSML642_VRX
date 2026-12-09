@@ -71,23 +71,30 @@ class GazeboVRXUtils:
     def set_pose(self, x: float, y: float, z: float, yaw: float) -> bool:
         qz = math.sin(yaw / 2.0)
         qw = math.cos(yaw / 2.0)
+
         req = (
             f'name: "{self.model_name}", '
             f"position: {{x: {x:.4f}, y: {y:.4f}, z: {z:.4f}}}, "
             f"orientation: {{x: 0.0, y: 0.0, z: {qz:.6f}, w: {qw:.6f}}}"
         )
+
         cmd = [
             "gz", "service",
             "-s", f"/world/{self.world_name}/set_pose/blocking",
             "--reqtype", "gz.msgs.Pose",
             "--reptype", "gz.msgs.Boolean",
-            "--timeout", "5000",
+            "--timeout", "15000",
             "--req", req,
         ]
-        for _ in range(2):
-            if self._run_gz(cmd, timeout=7.0, expect_true=True):
+
+        # Retry if Gazebo does not respond to the pose reset.
+        for attempt in range(3):
+            if self._run_gz(cmd, timeout=20.0, expect_true=True):
                 return True
-            time.sleep(0.2)
+
+            print(f"Pose reset failed on attempt {attempt + 1}/3")
+            time.sleep(0.5)
+
         return False
 
     def compute_current_force(self, current_xy: tuple[float, float]) -> tuple[float, float]:
@@ -136,3 +143,160 @@ class GazeboVRXUtils:
             if i == 0:
                 time.sleep(0.05)
         return ok
+    
+    def _send_marker(self, marker: str) -> bool:
+        """Send a GUI-only visualization marker to Gazebo."""
+        return self._run_gz(
+            [
+                "gz", "service",
+                "-s", "/marker_array",
+                "--reqtype", "gz.msgs.Marker_V",
+                "--reptype", "gz.msgs.Boolean",
+                "--timeout", "3000",
+                "--req", f"marker: {{{marker}}}",
+            ],
+            expect_true=True,
+        )
+
+    def show_goal_marker(
+        self, x: float, y: float, radius: float = 3.0
+    ) -> bool:
+        """Display the active goal and its acceptance radius."""
+
+        material = (
+            "material: {"
+            "ambient: {r: 0 g: 1 b: 0 a: 1} "
+            "diffuse: {r: 0 g: 1 b: 0 a: 1} "
+            "emissive: {r: 0 g: 0.5 b: 0 a: 1}"
+            "}"
+        )
+
+        # Vertical goal marker
+        pole = (
+            'action: ADD_MODIFY ns: "rl_navigation" '
+            'id: 1 type: CYLINDER visibility: GUI '
+            f"pose: {{position: {{x: {x} y: {y} z: 2.0}} "
+            "orientation: {w: 1}} "
+            "scale: {x: 0.5 y: 0.5 z: 4.0} "
+            + material
+        )
+
+        # Circular goal acceptance boundary
+        points = []
+        for i in range(73):
+            angle = 2.0 * math.pi * i / 72
+            px = x + radius * math.cos(angle)
+            py = y + radius * math.sin(angle)
+            points.append(
+                f"point: {{x: {px:.4f} y: {py:.4f} z: 0.4}}"
+            )
+
+        ring = (
+            'action: ADD_MODIFY ns: "rl_navigation" '
+            'id: 2 type: LINE_STRIP visibility: GUI '
+            "pose: {orientation: {w: 1}} "
+            + material + " " + " ".join(points)
+        )
+
+        pole_ok = self._send_marker(pole)
+        ring_ok = self._send_marker(ring)
+
+        return pole_ok and ring_ok
+
+    def clear_goal_marker(self) -> bool:
+        """Remove navigation goal markers."""
+        ok = True
+        for marker_id in (1, 2):
+            marker = (
+                'action: DELETE_MARKER ns: "rl_navigation" '
+                f"id: {marker_id}"
+            )
+            ok = self._send_marker(marker) and ok
+        return ok
+
+    
+    def show_current_marker(self, x, y, current_xy):
+        """Display water current direction, speed, and force."""
+
+        cx, cy = current_xy
+        speed = math.hypot(cx, cy)
+
+        # Remove the previous current visualization
+        for marker_id in (3, 4):
+            self._send_marker(
+                'action: DELETE_MARKER '
+                'ns: "rl_navigation" '
+                f'id: {marker_id}'
+            )
+
+        if speed < 1e-6:
+            return True
+
+        fx, fy = self.compute_current_force(current_xy)
+        force = math.hypot(fx, fy)
+
+        # Unit direction vector
+        ux = cx / speed
+        uy = cy / speed
+
+        # Arrow length proportional to current speed
+        length = 8.0 * speed
+
+        ex = x + length * ux
+        ey = y + length * uy
+
+        # Arrowhead geometry
+        head = 0.25 * length
+        width = 0.12 * length
+
+        lx = ex - head * ux - width * uy
+        ly = ey - head * uy + width * ux
+
+        rx = ex - head * ux + width * uy
+        ry = ey - head * uy - width * ux
+
+        material = (
+            "material: {"
+            "ambient: {r: 0 g: 0.5 b: 1 a: 1} "
+            "diffuse: {r: 0 g: 0.5 b: 1 a: 1} "
+            "emissive: {r: 0 g: 0.3 b: 0.8 a: 1}"
+            "}"
+        )
+
+        points = [
+            (x, y),
+            (ex, ey),
+            (ex, ey),
+            (lx, ly),
+            (ex, ey),
+            (rx, ry),
+        ]
+
+        point_msg = " ".join(
+            f"point: {{x: {px:.4f} y: {py:.4f} z: 1.5}}"
+            for px, py in points
+        )
+
+        arrow = (
+            'action: ADD_MODIFY ns: "rl_navigation" '
+            'id: 3 type: LINE_LIST visibility: GUI '
+            'pose: {orientation: {w: 1}} '
+            + material + " " + point_msg
+        )
+
+        label = (
+            'action: ADD_MODIFY ns: "rl_navigation" '
+            'id: 4 type: TEXT visibility: GUI '
+            f'text: "Current: {speed:.2f} m/s | {force:.0f} N" '
+            f'pose: {{position: {{x: {x} y: {y} z: 3.5}} '
+            'orientation: {w: 1}} '
+            'scale: {x: 1 y: 1 z: 1} '
+            + material
+        )
+
+        arrow_ok = self._send_marker(arrow)
+        label_ok = self._send_marker(label)
+
+        return arrow_ok and label_ok
+
+

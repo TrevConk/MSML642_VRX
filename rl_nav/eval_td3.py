@@ -36,7 +36,6 @@ def run_episode(env, predict, seed, options):
     path = [np.zeros(2)]
     reward_sum = 0.0
     official_status = {}
-    telemetry = []
     distances, ctes, headings, durations, hold_durations = [], [], [], [], []
     while True:
         obs, reward, terminated, truncated, info = env.step(predict(obs))
@@ -50,22 +49,6 @@ def run_episode(env, predict, seed, options):
             hold_durations.append(info["hold_step_s"])
         if options.get("official_task"):
             official_status = env.node.get_task_status()
-        if options.get("official_task") == "wayfinding":
-            errors = env.node.get_wayfinding_min_errors()
-            row = dict(
-                step=len(distances), sim_seconds=info["elapsed_sim_s"],
-                official_elapsed_s=official_status["elapsed"], waypoint=info["goal_index"] + 1,
-                arrived=info["arrived"], dist_to_goal_m=info["dist_to_goal"],
-                east_m=info["xy"][0], north_m=info["xy"][1],
-                goal_east_m=info["goal_xy"][0], goal_north_m=info["goal_xy"][1],
-                heading_error_rad=info["heading_error_rad"],
-                left_thrust=info["left_thrust"], right_thrust=info["right_thrust"],
-                official_min_errors=" ".join(map(str, errors)),
-            )
-            telemetry.append(row)
-            if row["arrived"]:
-                print(f"Waypoint {row['waypoint']} reached at step {row['step']} "
-                      f"({row['sim_seconds']:.2f} sim s, {row['dist_to_goal_m']:.2f} m)", flush=True)
         if terminated or truncated or official_status.get("state") == "finished":
             break
 
@@ -105,8 +88,6 @@ def run_episode(env, predict, seed, options):
         metrics.update(official_state=official_status["state"], official_elapsed_s=official_status["elapsed"],
                        official_score=official_status["score"])
     reset["path_time_s"] = np.r_[0.0, np.cumsum(durations)]
-    if telemetry:
-        reset["wayfinding_telemetry"] = telemetry
     return metrics, np.asarray(path), reset
 
 
@@ -261,9 +242,6 @@ def main():
                 pair = []
                 for controller, predict in predictors.items():
                     result = run_episode(env, predict, seed, config)
-                    telemetry = result[2].get("wayfinding_telemetry")
-                    if telemetry:
-                        write_csv(output / f"{run_tag}_seed_{seed}_telemetry.csv", telemetry)
                     metrics = result[0]
                     all_rows.append(dict(task=args.task, controller=controller, regime_mps=speed,
                                          fixed_current=config["fixed_current"], **metrics))
