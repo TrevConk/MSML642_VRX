@@ -1,0 +1,5 @@
+"seed","revision","checkpoint","current_mps","steps","path_length_m","waypoint_1_step","waypoint_2_step","waypoint_3_step","min_north_m","hull_grounded","final_lidar_m","termination_reason","telemetry"
+"344","before","step_40000","1.2","1500","1071.533","644","1497","","0.0859","False","30.0","step_limit","regression_telemetry/seed_344_before.csv"
+"344","after","step_40000","1.2","542","307.115","215","390","542","-0.0721","False","30.0","success","regression_telemetry/seed_344_after.csv"
+"345","before","final","1.2","114","73.207","","","","-6.2098","True","11.21679973602295","terrain_contact","regression_telemetry/seed_345_before.csv"
+"345","after","final","1.2","586","330.919","162","403","586","-0.0128","False","30.0","success","regression_telemetry/seed_345_after.csv"
