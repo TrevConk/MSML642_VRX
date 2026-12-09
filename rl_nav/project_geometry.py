@@ -26,6 +26,8 @@ def project_gps(east, north):
 
 def wayfinding_route(rng, start_pose, leg_range, count=3):
     """Sample northbound legs inside a conservative project corridor."""
+    # Multi-leg turns need clearance east of the terrain contact near x=-577.
+    west_bound = -560 if count > 1 else -580
     for _ in range(128):
         route = []
         east = north = 0.0
@@ -35,7 +37,7 @@ def wayfinding_route(rng, start_pose, leg_range, count=3):
             east += length * math.cos(bearing)
             north += length * math.sin(bearing)
             route.append((east, north))
-        if all(-580 <= start_pose[0] + x <= -440 and 169 <= start_pose[1] + y <= 259 for x, y in route):
+        if all(west_bound <= start_pose[0] + x <= -440 and 169 <= start_pose[1] + y <= 259 for x, y in route):
             return route
     raise RuntimeError("Could not sample a project Wayfinding route inside the corridor")
 

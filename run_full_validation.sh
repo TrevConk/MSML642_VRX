@@ -28,6 +28,7 @@ VENV_PATH="${VENV_PATH:-${VIRTUAL_ENV:-$PWD/linux_venv_20261113}}"
 BASE_MODEL_DIR="${BASE_MODEL_DIR:-models/td3_stage_3}"
 OUT_ROOT="${OUT_ROOT:-validation/full_suite}"
 CONTROLLER_PROFILE="${CONTROLLER_PROFILE:-baseline}"
+RESUME_PROJECT_VAL="${RESUME_PROJECT_VAL:-false}"
 
 MODEL_DIRS=(
   "${BASE_MODEL_DIR}/savepoints/step_10000"
@@ -51,7 +52,14 @@ export OPENBLAS_NUM_THREADS=1
 export GZ_SIM_RESOURCE_PATH="$PWD/rl_nav/worlds:$PWD/src/vrx/vrx_gz/models:$PWD/src/vrx/vrx_urdf/vrx_gazebo/models:$PWD/src/vrx/vrx_urdf:$PWD/install/share:$PWD/install/wamv_description/share:$PWD/install/wamv_gazebo/share:${GZ_SIM_RESOURCE_PATH:-}"
 
 mkdir -p "$(dirname -- "$OUT_ROOT")"
-mkdir -- "$OUT_ROOT"
+if [[ "$RESUME_PROJECT_VAL" == "true" ]]; then
+  if [[ "$RUN_OFFICIAL_VAL" != "false" || ! -d "$OUT_ROOT/project" ]]; then
+    echo "Project resume requires an existing project output directory and RUN_OFFICIAL_VAL=false." >&2
+    exit 2
+  fi
+else
+  mkdir -- "$OUT_ROOT"
+fi
 TMP_WORK_DIR="$(mktemp -d)"
 GZ_PID=""
 
